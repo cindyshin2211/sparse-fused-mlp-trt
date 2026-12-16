@@ -41,26 +41,27 @@ def grid():
     fig.savefig(f"{R}/docs/grid_heatmap.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
 
 def pipeline():   # the three FC1/FC2 execution paths compared in the paper
-    from matplotlib.patches import FancyBboxPatch
-    SP, DN, EX = ("#eaf1fe", "#3b6fd9", "#234a9c"), ("#fdf0e7", "#dd8452", "#a8501f"), ("#f2f3f5", "#a3aab4", "#5b6570")   # fill, edge, text
-    fig, ax = plt.subplots(figsize=(9.6, 3.3)); ax.set_xlim(0, 9.6); ax.set_ylim(0.1, 3.4); ax.axis("off")
-    rows = [("TensorRT 2:4", "default", [("FC1 + GELU", "dense", DN, 2.5), ("FC2", "sparse", SP, 1.3)], "FC1 loses sparsity"),
-            ("TensorRT 2:4", "GELU split out", [("FC1", "sparse", SP, 1.3), ("GELU", "extra kernel", EX, 1.0), ("FC2", "sparse", SP, 1.3)],
-             "extra pass over the FC1 output"),
-            ("This repository", "fused sparse kernel", [("FC1 + GELU", "sparse", SP, 2.5), ("FC2", "sparse", SP, 1.3)], "sparse FC1, no extra pass")]
-    for i, (a, b, boxes, note) in enumerate(rows):
-        y = 2.85 - i * 1.05; last = i == 2
-        if last: ax.add_patch(FancyBboxPatch((0.02, y - 0.47), 9.56, 0.94, boxstyle="round,pad=0,rounding_size=0.1", fc="#f5f8ff", ec="#d5e1fb", lw=1))
-        ax.text(0.2, y + 0.13, a, fontsize=10.5, fontweight="bold", va="center", color="#1f2733")
-        ax.text(0.2, y - 0.15, b, fontsize=9, color="#6b7480", va="center"); x = 2.4
-        for j, (t, sub, (fc, ec, tc), w) in enumerate(boxes):
-            if j: ax.annotate("", (x, y), (x - 0.3, y), arrowprops=dict(arrowstyle="-|>", color="#9aa3ad", lw=1.1, shrinkA=2, shrinkB=2))
-            solid = last and j == 0   # the fused sparse FC1 is the one filled box
-            ax.add_patch(FancyBboxPatch((x, y - 0.29), w, 0.58, boxstyle="round,pad=0,rounding_size=0.09", fc=ec if solid else fc, ec=ec, lw=1.3))
-            ax.text(x + w / 2, y + 0.09, t, color="white" if solid else tc, fontsize=10, fontweight="bold", ha="center", va="center")
-            ax.text(x + w / 2, y - 0.13, sub, color="white" if solid else tc, fontsize=8.5, ha="center", va="center"); x += w + 0.3
-        ax.text(6.95, y, note, fontsize=9.5, va="center", color="#234a9c" if last else "#4a5360", fontweight="bold" if last else "normal")
-    fig.savefig(f"{R}/docs/pipeline.png", bbox_inches="tight", pad_inches=0.06); plt.close(fig)
+    from matplotlib.patches import Rectangle
+    NAVY, MID, PALE, LINE = "#1f3b63", "#3e6fae", "#dfe8f3", "#1f2a38"
+    plt.rcParams["hatch.linewidth"] = 0.5; plt.rcParams["hatch.color"] = NAVY
+    F = {"family": "Liberation Sans"}; fig, ax = plt.subplots(figsize=(9.1, 2.75)); ax.set_xlim(0, 9.1); ax.set_ylim(0, 2.75); ax.axis("off")
+    # (label, [(text, style, width)], note); style: d = dense GEMM, s = sparse GEMM, g = separate GELU kernel
+    rows = [("(a) TensorRT 2:4", [("FC1 GEMM + GELU", "d", 2.3), ("FC2 GEMM", "s", 1.5)], "FC1 is dense"),
+            ("(b) TensorRT 2:4,\n      GELU not fused", [("FC1 GEMM", "s", 1.5), ("GELU", "g", 0.8), ("FC2 GEMM", "s", 1.5)], "one more kernel"),
+            ("(c) Fused kernel (ours)", [("FC1 GEMM + GELU", "s", 2.3), ("FC2 GEMM", "s", 1.5)], "FC1 is sparse, GELU stays fused")]
+    for i, (lab, boxes, note) in enumerate(rows):
+        y = 2.3 - i * 0.78; ax.text(0, y, lab, fontsize=10, va="center", color=LINE, linespacing=1.25, **F); x = 2.15
+        for j, (t, k, w) in enumerate(boxes):
+            if j: ax.annotate("", (x, y), (x - 0.28, y), arrowprops=dict(arrowstyle="->", color=LINE, lw=0.9, shrinkA=0, shrinkB=0))
+            fc = {"d": "white", "s": MID, "g": PALE}[k]
+            ax.add_patch(Rectangle((x, y - 0.22), w, 0.44, fc=fc, ec=LINE, lw=0.9, hatch="////" if k == "d" else None))
+            if k == "d": ax.add_patch(Rectangle((x + 0.25, y - 0.13), w - 0.5, 0.26, fc="white", ec="none"))   # clear the hatch behind the text
+            ax.text(x + w / 2, y - 0.01, t, color="white" if k == "s" else LINE, fontsize=9.5, ha="center", va="center", **F); x += w + 0.28
+        ax.text(6.9, y, note, fontsize=9.5, va="center", color=LINE, style="italic", **F)
+    x = 2.15
+    for fc, h, t, w in [(MID, None, "sparse GEMM (Sparse Tensor Cores)", 3.05), ("white", "////", "dense GEMM", 1.45), (PALE, None, "separate kernel", 0)]:
+        ax.add_patch(Rectangle((x, 0.12), 0.26, 0.15, fc=fc, ec=LINE, lw=0.8, hatch=h)); ax.text(x + 0.34, 0.19, t, fontsize=8.5, va="center", color=LINE, **F); x += w
+    fig.savefig(f"{R}/docs/pipeline.png", bbox_inches="tight", pad_inches=0.05); plt.close(fig)
 
 def readme():   # per-GPU collapsible tables, written between the grid-tables markers of README.md
     d = json.load(open(f"{R}/results/grid_4gpu.json")); out = []
