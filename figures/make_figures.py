@@ -42,37 +42,25 @@ def grid():
 
 def pipeline():   # the three FC1/FC2 execution paths compared in the paper
     from matplotlib.patches import FancyBboxPatch
-    GRAY = "#8a8a8a"; fig, ax = plt.subplots(figsize=(9.6, 3.5)); ax.set_xlim(0, 9.6); ax.set_ylim(0, 3.5); ax.axis("off")
-    rows = [("TensorRT 2:4", "default", [("FC1 + GELU", "dense", ORANGE, 2.5), ("FC2", "sparse", BLUE, 1.3)], "FC1 loses sparsity"),
-            ("TensorRT 2:4", "GELU split out", [("FC1", "sparse", BLUE, 1.3), ("GELU", "extra kernel", GRAY, 1.0), ("FC2", "sparse", BLUE, 1.3)],
+    SP, DN, EX = ("#eaf1fe", "#3b6fd9", "#234a9c"), ("#fdf0e7", "#dd8452", "#a8501f"), ("#f2f3f5", "#a3aab4", "#5b6570")   # fill, edge, text
+    fig, ax = plt.subplots(figsize=(9.6, 3.3)); ax.set_xlim(0, 9.6); ax.set_ylim(0.1, 3.4); ax.axis("off")
+    rows = [("TensorRT 2:4", "default", [("FC1 + GELU", "dense", DN, 2.5), ("FC2", "sparse", SP, 1.3)], "FC1 loses sparsity"),
+            ("TensorRT 2:4", "GELU split out", [("FC1", "sparse", SP, 1.3), ("GELU", "extra kernel", EX, 1.0), ("FC2", "sparse", SP, 1.3)],
              "extra pass over the FC1 output"),
-            ("This repository", "fused sparse kernel", [("FC1 + GELU", "sparse", BLUE, 2.5), ("FC2", "sparse", BLUE, 1.3)], "sparse FC1, no extra pass")]
+            ("This repository", "fused sparse kernel", [("FC1 + GELU", "sparse", SP, 2.5), ("FC2", "sparse", SP, 1.3)], "sparse FC1, no extra pass")]
     for i, (a, b, boxes, note) in enumerate(rows):
-        y = 2.72 - i * 1.02; last = i == 2
-        ax.text(0.05, y + 0.12, a, fontsize=10.5, fontweight="bold", va="center"); ax.text(0.05, y - 0.16, b, fontsize=9, color=INK2, va="center")
-        x = 2.35
-        for j, (t, sub, c, w) in enumerate(boxes):
-            if j: ax.annotate("", (x, y), (x - 0.3, y), arrowprops=dict(arrowstyle="-|>", color=INK2, lw=1.2, shrinkA=1, shrinkB=1))
-            ax.add_patch(FancyBboxPatch((x, y - 0.3), w, 0.6, boxstyle="round,pad=0,rounding_size=0.07", fc=c, ec="none"))
-            ax.text(x + w / 2, y + 0.09, t, color="white", fontsize=10, fontweight="bold", ha="center", va="center")
-            ax.text(x + w / 2, y - 0.14, sub, color="white", fontsize=8.5, ha="center", va="center"); x += w + 0.3
-        ax.text(6.95, y, note, fontsize=10, va="center", color=INK, fontweight="bold" if last else "normal")
-        if i < 2: ax.plot([0.05, 9.55], [y - 0.51, y - 0.51], color=GRID, lw=1)
-    for k, (c, t) in enumerate([(BLUE, "Sparse Tensor Cores"), (ORANGE, "dense GEMM"), (GRAY, "separate GELU kernel")]):
-        ax.add_patch(FancyBboxPatch((2.35 + k * 2.2, 0.1), 0.2, 0.16, boxstyle="round,pad=0,rounding_size=0.03", fc=c, ec="none"))
-        ax.text(2.63 + k * 2.2, 0.18, t, fontsize=8.5, color=INK2, va="center")
-    fig.savefig(f"{R}/docs/pipeline.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
-
-def medians():   # median latency reduction per GPU
-    d = json.load(open(f"{R}/results/grid_4gpu.json")); fig, ax = plt.subplots(figsize=(6.4, 2.3))
-    v = [-st.median([x for r in d[g].values() for x in r]) for g, _ in GPUS]; names = [n for _, n in GPUS]
-    ax.barh(range(4), v, height=0.55, color=BLUE)
-    for i, x in enumerate(v): ax.text(x + 0.2, i, f"{x:.1f}%", va="center", fontsize=10, fontweight="bold")
-    ax.set_yticks(range(4)); ax.set_yticklabels(names, fontsize=10, color=INK); ax.invert_yaxis(); ax.set_xlim(0, max(v) * 1.15)
-    ax.set_xticks([]); ax.tick_params(length=0)
-    for s_ in ax.spines.values(): s_.set_visible(False)
-    ax.set_title("Median end-to-end latency reduction against TensorRT 2:4", loc="left", fontsize=10.5, x=-0.27)
-    fig.savefig(f"{R}/docs/median_by_gpu.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
+        y = 2.85 - i * 1.05; last = i == 2
+        if last: ax.add_patch(FancyBboxPatch((0.02, y - 0.47), 9.56, 0.94, boxstyle="round,pad=0,rounding_size=0.1", fc="#f5f8ff", ec="#d5e1fb", lw=1))
+        ax.text(0.2, y + 0.13, a, fontsize=10.5, fontweight="bold", va="center", color="#1f2733")
+        ax.text(0.2, y - 0.15, b, fontsize=9, color="#6b7480", va="center"); x = 2.4
+        for j, (t, sub, (fc, ec, tc), w) in enumerate(boxes):
+            if j: ax.annotate("", (x, y), (x - 0.3, y), arrowprops=dict(arrowstyle="-|>", color="#9aa3ad", lw=1.1, shrinkA=2, shrinkB=2))
+            solid = last and j == 0   # the fused sparse FC1 is the one filled box
+            ax.add_patch(FancyBboxPatch((x, y - 0.29), w, 0.58, boxstyle="round,pad=0,rounding_size=0.09", fc=ec if solid else fc, ec=ec, lw=1.3))
+            ax.text(x + w / 2, y + 0.09, t, color="white" if solid else tc, fontsize=10, fontweight="bold", ha="center", va="center")
+            ax.text(x + w / 2, y - 0.13, sub, color="white" if solid else tc, fontsize=8.5, ha="center", va="center"); x += w + 0.3
+        ax.text(6.95, y, note, fontsize=9.5, va="center", color="#234a9c" if last else "#4a5360", fontweight="bold" if last else "normal")
+    fig.savefig(f"{R}/docs/pipeline.png", bbox_inches="tight", pad_inches=0.06); plt.close(fig)
 
 def readme():   # per-GPU collapsible tables, written between the grid-tables markers of README.md
     d = json.load(open(f"{R}/results/grid_4gpu.json")); out = []
@@ -81,12 +69,12 @@ def readme():   # per-GPU collapsible tables, written between the grid-tables ma
     for g, name in GPUS:
         M = [d[g][m] for m, _ in MODELS]; flat = [v for r in M for v in r]; nb = len(M[0])
         out += ["<details>", f"<summary><b>{name}</b>: median {st.median(flat):+.1f}%, best {min(flat):+.1f}%, "
-                f"faster in {sum(neg(v) for v in flat)} of {len(flat)} cells</summary>", "",
+                f"faster in {sum(neg(v) for v in flat)} of {len(flat)} cells</summary>", "", '<div align="center">', "",
                 "| Model | " + " | ".join(f"b{2 ** j}" for j in range(nb)) + " |", "|---|" + "---:|" * nb]
-        out += [f"| {n} | " + " | ".join(mark(v) for v in r) + " |" for (_, n), r in zip(MODELS, M)] + ["", "</details>", ""]
+        out += [f"| {n} | " + " | ".join(mark(v) for v in r) + " |" for (_, n), r in zip(MODELS, M)] + ["", "</div>", "", "</details>", ""]
     a, b = "<!-- grid-tables:begin -->\n", "<!-- grid-tables:end -->"
     s = open(f"{R}/README.md").read(); i, j = s.index(a) + len(a), s.index(b)
     open(f"{R}/README.md", "w").write(s[:i] + "\n".join(out) + s[j:])
 
 if __name__ == "__main__":
-    os.makedirs(f"{R}/docs", exist_ok=True); grid(); pipeline(); medians(); readme(); print("wrote docs/*.png, README.md result tables")
+    os.makedirs(f"{R}/docs", exist_ok=True); grid(); pipeline(); readme(); print("wrote docs/*.png, README.md result tables")

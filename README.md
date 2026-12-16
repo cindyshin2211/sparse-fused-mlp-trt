@@ -28,6 +28,8 @@ decision silently discards the sparsity.
 Latency change is `(ours / baseline - 1) x 100`, negative is faster. End-to-end, CUDA Graph, best of three
 engine builds. The baseline is the faster of two TensorRT 2:4 engines (original graph and sequence-first graph).
 
+<div align="center">
+
 | GPU | Arch | TensorRT | Median change, 13 models | Batch sizes |
 |---|---|---|---:|---|
 | RTX 5090 | sm_120 | 11.2 | **-11.7%** | 1 to 128 |
@@ -35,9 +37,10 @@ engine builds. The baseline is the faster of two TensorRT 2:4 engines (original 
 | RTX A6000 | sm_86 | 10.3 | **-5.4%** | 1 to 128 |
 | Jetson AGX Orin | sm_87 | 10.3 | **-4.1%** | 1 to 8 |
 
+</div>
+
 The fused kernel is faster in 357 of 364 cells (range -26.7% to +2.3%).
 
-<p align="center"><img src="docs/median_by_gpu.png" alt="Median latency reduction per GPU: RTX 5090 11.7%, RTX 2000 Ada 9.1%, RTX A6000 5.4%, Jetson Orin 4.1%" width="60%"></p>
 
 ### Every cell, per GPU
 
@@ -47,6 +50,8 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 <!-- grid-tables:begin -->
 <details>
 <summary><b>RTX 5090</b>: median -11.7%, best -26.7%, faster in 104 of 104 cells</summary>
+
+<div align="center">
 
 | Model | b1 | b2 | b4 | b8 | b16 | b32 | b64 | b128 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -64,10 +69,14 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 | ViT-L@384 | 🔹 -7.3 | 🔹 -5.8 | 🟦 -11.8 | 🟦 -17.6 | 🟦 -15.4 | 🟦 -16.3 | 🟦 -14.4 | 🟦 -14.1 |
 | ViT-H | 🟦 -16.6 | 🟦 -18.2 | 🟦 -12.0 | 🔹 -9.1 | 🟦 -15.9 | 🟦 -17.3 | 🟦 -19.0 | 🟦 -15.7 |
 
+</div>
+
 </details>
 
 <details>
 <summary><b>RTX 2000 Ada</b>: median -9.1%, best -22.0%, faster in 102 of 104 cells</summary>
+
+<div align="center">
 
 | Model | b1 | b2 | b4 | b8 | b16 | b32 | b64 | b128 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -85,10 +94,14 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 | ViT-L@384 | 🔹 -8.8 | 🟦 -10.5 | 🔹 -8.9 | 🟦 -10.7 | 🟦 -10.1 | 🟦 -10.2 | 🟦 -10.0 | 🔹 -9.9 |
 | ViT-H | 🔹 -9.1 | 🟦 -11.3 | 🟦 -14.4 | 🟦 -10.4 | 🟦 -10.8 | 🟦 -11.5 | 🟦 -11.3 | 🟦 -10.7 |
 
+</div>
+
 </details>
 
 <details>
 <summary><b>RTX A6000</b>: median -5.4%, best -17.9%, faster in 101 of 104 cells</summary>
+
+<div align="center">
 
 | Model | b1 | b2 | b4 | b8 | b16 | b32 | b64 | b128 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -106,10 +119,14 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 | ViT-L@384 | 🔹 -5.1 | 🔹 -5.8 | 🔹 -6.2 | 🔹 -7.1 | 🔹 -4.8 | 🔹 -5.9 | 🔹 -8.3 | 🔹 -6.6 |
 | ViT-H | 🔹 -7.4 | 🔹 -8.3 | 🔹 -6.8 | 🟦 -10.2 | 🔹 -4.7 | 🔹 -6.0 | 🔹 -7.5 | 🔹 -6.2 |
 
+</div>
+
 </details>
 
 <details>
 <summary><b>Jetson Orin</b>: median -4.1%, best -19.8%, faster in 50 of 52 cells</summary>
+
+<div align="center">
 
 | Model | b1 | b2 | b4 | b8 |
 |---|---:|---:|---:|---:|
@@ -127,6 +144,8 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 | ViT-L@384 | 🔹 -1.4 | 🔹 -4.7 | 🔹 -7.3 | 🟦 -11.7 |
 | ViT-H | 🔹 -7.0 | 🔹 -2.6 | 🔹 -4.1 | 🔹 -2.7 |
 
+</div>
+
 </details>
 <!-- grid-tables:end -->
 
@@ -138,12 +157,16 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 Replacing GELU with a standalone plugin lets TensorRT pick a sparse FC1 without changing the graph outputs.
 Median latency change against TensorRT 2:4 default, 41 cells:
 
+<div align="center">
+
 | GPU | TensorRT, GELU fusion broken | Fused sparse kernel |
 |---|---:|---:|
 | RTX 5090 | +1.1% | **-8.4%** |
 | RTX 2000 Ada | -6.9% | **-9.2%** |
 | RTX A6000 | -1.3% | **-5.4%** |
 | Jetson AGX Orin | +5.8% | **-2.9%** |
+
+</div>
 
 The fused sparse kernel is faster than the fusion-broken engine in 40 of 41 cells.
 
@@ -155,12 +178,16 @@ The fused sparse kernel is faster than the fusion-broken engine in 40 of 41 cell
 2x2 ablation with the same kernel (sparse or dense FC1, fused or separate GELU), median of five models at
 batch 1, end-to-end:
 
+<div align="center">
+
 | GPU | 2:4 sparsity (sparse vs fastest dense) | GELU fusion (fused vs separate kernel) |
 |---|---:|---:|
 | Jetson AGX Orin | -9.9% | -2.0% |
 | RTX A6000 | -8.1% | -1.8% |
 | RTX 2000 Ada | -6.4% | -0.8% |
 | RTX 5090 | -5.7% | -3.2% |
+
+</div>
 
 </details>
 
