@@ -1,0 +1,20 @@
+--- a/include/cutlass/gemm/threadblock/mma_sparse_multistage.h
++++ b/include/cutlass/gemm/threadblock/mma_sparse_multistage.h
+@@ -185,7 +185,7 @@
+ 
+     /// E operand is tiny.  For the most of time, not all the warps are needed
+     /// to load it from the global memory.
+-    static int const kValidWarps = IteratorE::ThreadMap::kThreads / 32;
++    static int const kValidWarps = (IteratorE::ThreadMap::kThreads + 31) / 32;
+ 
+     /// B operand is twice as big as A which brings very high register pressure.
+     /// We have to sacrifice the double buffer when the warp tile size is big.
+@@ -245,7 +245,7 @@
+       smem_iterator_B_(shared_storage.operand_B_ref(), thread_idx),
+       smem_iterator_E_(shared_storage.operand_E_ref(), thread_idx)
+   {
+-    is_warp_valid_ = warp_idx < Detail::kValidWarps;
++    is_warp_valid_ = thread_idx < IteratorE::ThreadMap::kThreads;
+ 
+     // Compute warp location within threadblock tile by mapping the warp_id to
+     // three coordinates:

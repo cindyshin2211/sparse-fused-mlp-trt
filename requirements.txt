@@ -1,0 +1,9 @@
+# Versions used on Jetson AGX Orin (Python 3.10). The x86 servers used Python 3.12 with the same package versions.
+torch==2.8.0
+torchvision==0.23.0
+timm==1.0.26
+onnx==1.21.0
+onnx_graphsurgeon==0.6.1
+numpy==1.26.4
+matplotlib==3.10.8
+# TensorRT Python bindings (import name: tensorrt) come from the TensorRT install: 10.3 (A6000, Ada, Orin), 11.2 (RTX 5090)

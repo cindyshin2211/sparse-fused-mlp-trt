@@ -1,0 +1,13 @@
+deitS deit_small_patch16_224
+deit3S deit3_small_patch16_224
+caitS24 cait_s24_224
+deitB deit_base_patch16_224
+deit3B deit3_base_patch16_224
+beitB beit_base_patch16_224
+vitB384 vit_base_patch16_384
+mixerB mixer_b16_224
+vitL vit_large_patch16_224
+deit3L deit3_large_patch16_224
+mixerL mixer_l16_224
+vitL384 vit_large_patch16_384
+vitH vit_huge_patch14_224
