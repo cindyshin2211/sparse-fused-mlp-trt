@@ -34,10 +34,11 @@ def grid():
         ax.grid(which="minor", color="white", lw=2); ax.tick_params(which="both", length=0)
         for s in ax.spines.values(): s.set_visible(False)
         ax.set_title(f"{name}   median {st.median(M.ravel()):+.1f}%", loc="left", fontsize=9.5, fontweight="bold")
-    cb = fig.colorbar(im, ax=axs, fraction=0.012, pad=0.01); cb.outline.set_visible(False)
-    cb.set_label("latency change vs TensorRT 2:4 (%), negative = faster")
-    fig.suptitle("End-to-end latency of the fused sparse kernel against the faster TensorRT 2:4 engine", x=0.01, ha="left", fontsize=11)
-    fig.savefig(f"{R}/docs/grid_heatmap.png", bbox_inches="tight"); plt.close(fig)
+    cb = fig.colorbar(im, ax=axs, fraction=0.012, pad=0.035); cb.outline.set_visible(False)
+    cb.set_label("latency change vs TensorRT 2:4 (%), negative = faster", labelpad=8)
+    fig.canvas.draw(); p = axs[0].get_position()   # title starts at the left edge of the first panel
+    fig.text(p.x0, p.y1 + 0.075, "End-to-end latency of the fused sparse kernel against the faster TensorRT 2:4 engine", ha="left", va="bottom", fontsize=11)
+    fig.savefig(f"{R}/docs/grid_heatmap.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
 
 def readme():   # per-GPU collapsible tables, written between the grid-tables markers of README.md
     d = json.load(open(f"{R}/results/grid_4gpu.json")); out = []
