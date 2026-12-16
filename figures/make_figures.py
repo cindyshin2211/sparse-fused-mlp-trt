@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# make_figures.py — draw the README figure and fill the README per-GPU result tables from results/. Output: docs/grid_heatmap.png, README.md
+# make_figures.py — draw the README figures and fill the README per-GPU result tables from results/. Output: docs/*.png, README.md
 import json, math, os, statistics as st
 import numpy as np, matplotlib
 matplotlib.use("Agg")
@@ -40,6 +40,40 @@ def grid():
     fig.text(p.x0, p.y1 + 0.075, "End-to-end latency of the fused sparse kernel against the faster TensorRT 2:4 engine", ha="left", va="bottom", fontsize=11)
     fig.savefig(f"{R}/docs/grid_heatmap.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
 
+def pipeline():   # the three FC1/FC2 execution paths compared in the paper
+    from matplotlib.patches import FancyBboxPatch
+    GRAY = "#8a8a8a"; fig, ax = plt.subplots(figsize=(9.6, 3.5)); ax.set_xlim(0, 9.6); ax.set_ylim(0, 3.5); ax.axis("off")
+    rows = [("TensorRT 2:4", "default", [("FC1 + GELU", "dense", ORANGE, 2.5), ("FC2", "sparse", BLUE, 1.3)], "FC1 loses sparsity"),
+            ("TensorRT 2:4", "GELU split out", [("FC1", "sparse", BLUE, 1.3), ("GELU", "extra kernel", GRAY, 1.0), ("FC2", "sparse", BLUE, 1.3)],
+             "extra pass over the FC1 output"),
+            ("This repository", "fused sparse kernel", [("FC1 + GELU", "sparse", BLUE, 2.5), ("FC2", "sparse", BLUE, 1.3)], "sparse FC1, no extra pass")]
+    for i, (a, b, boxes, note) in enumerate(rows):
+        y = 2.72 - i * 1.02; last = i == 2
+        ax.text(0.05, y + 0.12, a, fontsize=10.5, fontweight="bold", va="center"); ax.text(0.05, y - 0.16, b, fontsize=9, color=INK2, va="center")
+        x = 2.35
+        for j, (t, sub, c, w) in enumerate(boxes):
+            if j: ax.annotate("", (x, y), (x - 0.3, y), arrowprops=dict(arrowstyle="-|>", color=INK2, lw=1.2, shrinkA=1, shrinkB=1))
+            ax.add_patch(FancyBboxPatch((x, y - 0.3), w, 0.6, boxstyle="round,pad=0,rounding_size=0.07", fc=c, ec="none"))
+            ax.text(x + w / 2, y + 0.09, t, color="white", fontsize=10, fontweight="bold", ha="center", va="center")
+            ax.text(x + w / 2, y - 0.14, sub, color="white", fontsize=8.5, ha="center", va="center"); x += w + 0.3
+        ax.text(6.95, y, note, fontsize=10, va="center", color=INK, fontweight="bold" if last else "normal")
+        if i < 2: ax.plot([0.05, 9.55], [y - 0.51, y - 0.51], color=GRID, lw=1)
+    for k, (c, t) in enumerate([(BLUE, "Sparse Tensor Cores"), (ORANGE, "dense GEMM"), (GRAY, "separate GELU kernel")]):
+        ax.add_patch(FancyBboxPatch((2.35 + k * 2.2, 0.1), 0.2, 0.16, boxstyle="round,pad=0,rounding_size=0.03", fc=c, ec="none"))
+        ax.text(2.63 + k * 2.2, 0.18, t, fontsize=8.5, color=INK2, va="center")
+    fig.savefig(f"{R}/docs/pipeline.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
+
+def medians():   # median latency reduction per GPU
+    d = json.load(open(f"{R}/results/grid_4gpu.json")); fig, ax = plt.subplots(figsize=(6.4, 2.3))
+    v = [-st.median([x for r in d[g].values() for x in r]) for g, _ in GPUS]; names = [n for _, n in GPUS]
+    ax.barh(range(4), v, height=0.55, color=BLUE)
+    for i, x in enumerate(v): ax.text(x + 0.2, i, f"{x:.1f}%", va="center", fontsize=10, fontweight="bold")
+    ax.set_yticks(range(4)); ax.set_yticklabels(names, fontsize=10, color=INK); ax.invert_yaxis(); ax.set_xlim(0, max(v) * 1.15)
+    ax.set_xticks([]); ax.tick_params(length=0)
+    for s_ in ax.spines.values(): s_.set_visible(False)
+    ax.set_title("Median end-to-end latency reduction against TensorRT 2:4", loc="left", fontsize=10.5, x=-0.27)
+    fig.savefig(f"{R}/docs/median_by_gpu.png", bbox_inches="tight", pad_inches=0.08); plt.close(fig)
+
 def readme():   # per-GPU collapsible tables, written between the grid-tables markers of README.md
     d = json.load(open(f"{R}/results/grid_4gpu.json")); out = []
     neg = lambda v: math.copysign(1, v) < 0   # -0.0 is a negative value rounded to one decimal
@@ -55,4 +89,4 @@ def readme():   # per-GPU collapsible tables, written between the grid-tables ma
     open(f"{R}/README.md", "w").write(s[:i] + "\n".join(out) + s[j:])
 
 if __name__ == "__main__":
-    os.makedirs(f"{R}/docs", exist_ok=True); grid(); readme(); print("wrote docs/grid_heatmap.png, README.md result tables")
+    os.makedirs(f"{R}/docs", exist_ok=True); grid(); pipeline(); medians(); readme(); print("wrote docs/*.png, README.md result tables")

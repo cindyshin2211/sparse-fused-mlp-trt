@@ -21,27 +21,7 @@ selects a sparse kernel for FC1 (GEMM + GELU). The reason is not that sparse is 
 into the FC1 GEMM, and its kernel library has no FP16 sparse GEMM with a GELU epilogue, so the fusion
 decision silently discards the sparsity.
 
-```mermaid
-flowchart LR
-  subgraph A["TensorRT 2:4 (default)"]
-    direction LR
-    a1["FC1 dense GEMM<br/>+ GELU (fused)"]:::dense --> a2["FC2 sparse GEMM"]:::sparse
-  end
-  subgraph B["TensorRT 2:4, GELU fusion broken"]
-    direction LR
-    b1["FC1 sparse GEMM"]:::sparse --> b2["GELU kernel"]:::extra --> b3["FC2 sparse GEMM"]:::sparse
-  end
-  subgraph C["This repository"]
-    direction LR
-    c1["FC1 sparse GEMM<br/>+ GELU epilogue"]:::sparse --> c2["FC2 sparse GEMM<br/>+ residual"]:::sparse
-  end
-  classDef dense fill:#f47230,stroke:#f47230,color:#fff
-  classDef sparse fill:#257de0,stroke:#257de0,color:#fff
-  classDef extra fill:#888,stroke:#888,color:#fff
-```
-
-Blue boxes run on Sparse Tensor Cores. `A` loses sparsity in FC1, `B` pays for an extra pass over the FC1
-output, `C` keeps both.
+<p align="center"><img src="docs/pipeline.png" alt="FC1 and FC2 execution paths: TensorRT 2:4 default runs FC1 dense with fused GELU, TensorRT with GELU split out runs sparse FC1 plus a separate GELU kernel, this repository runs sparse FC1 with a GELU epilogue" width="85%"></p>
 
 ## Results
 
@@ -57,13 +37,7 @@ engine builds. The baseline is the faster of two TensorRT 2:4 engines (original 
 
 The fused kernel is faster in 357 of 364 cells (range -26.7% to +2.3%).
 
-```mermaid
-xychart-beta
-    title "Median end-to-end latency reduction against TensorRT 2:4 (%)"
-    x-axis ["RTX 5090", "RTX 2000 Ada", "RTX A6000", "Jetson AGX Orin"]
-    y-axis "Reduction (%)" 0 --> 14
-    bar [11.7, 9.1, 5.4, 4.1]
-```
+<p align="center"><img src="docs/median_by_gpu.png" alt="Median latency reduction per GPU: RTX 5090 11.7%, RTX 2000 Ada 9.1%, RTX A6000 5.4%, Jetson Orin 4.1%" width="60%"></p>
 
 ### Every cell, per GPU
 
@@ -222,8 +196,8 @@ term (three GPUs). See [Gain prediction model](#gain-prediction-model).
 | `baseline/` | TensorRT 2:4 with GELU fusion broken (standalone GELU plugin) |
 | `model/` | Gain prediction model, calibration data, pre-registered predictions, end-to-end measurements |
 | `results/` | Aggregated results used in the paper |
-| `figures/` | Script that draws the README figure and fills the per-GPU result tables from `results/` |
-| `docs/` | README figure |
+| `figures/` | Script that draws the README figures and fills the per-GPU result tables from `results/` |
+| `docs/` | README figures |
 | `third_party/` | CUTLASS version and patch |
 
 ## Requirements
