@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-# surg_res3.py <in.onnx> <in.json> <out.onnx> <min dim> — replace each transformer block tail (residual add, LayerNorm, MLP, residual add) with the plugin node and write the packed 2:4 weights to ./data.
-#   (original development notes below, in Korean)
-# surg_res3.py — 11/21 surg_res2.py + layer scale (DeiT3 ls2 · BEiT · CaiT gamma_2) 를 fc2 가중치 · bias 행에 곱해 넣는다 (행 스케일이라 2:4 유지).
-#   다음 LN 이 하나가 아니거나 (BEiT 마지막 블록 → fc_norm 평균, CaiT 마지막 trunk → token 블록 Concat) 잔차 구조가 다르면 (CaiT token 블록) 그 블록은 TRT 에 둔다.
-# surg_res2.py — 11/21 surg_res.py 복사본. Mixer 도 받도록 일반화: MLP 이름 mlp | mlp_channels, 앞 가지(p) 는 attn/proj/Add 대신 "블록 Add 의 입력 중 norm1 입력(=잔차 x) 이 아닌 것".
-# surg_res.py <in.onnx> <in.json> <out.onnx> <minDim> [접두] — 11/19 경계 비용 제거 실험.
-#   surg.py (11/14 fair) 와 같은 가중치 추출에, 블록의 residual add · norm2 (LN) · MLP · residual add 를 플러그인 하나로 바꾼다.
-#   플러그인 입력: p = attn/proj/Add 출력, x = 블록 입력 residual. 출력 = x + p + MLP(LN2(x + p)) (= Add_1 출력).
-#   LN 가중치는 data/allblk/<접두>_bNN_ln2_{w,b}.bin (fp16), eps 는 _ln2_eps.bin (f32).
+# surg_res3.py <in.onnx> <in.json> <out.onnx> <min dim> [prefix] — replace the tail of each transformer block (residual add, norm2 LayerNorm, MLP, residual add)
+#   with one plugin node and write the packed 2:4 weights to ./data/allblk.
+#   Plugin inputs: p = attention branch output, x = block input (residual). Output = x + p + MLP(LN2(x + p)).
+#   Mixer blocks are supported (MLP name mlp | mlp_channels; p is the block Add input that is not the norm1 input).
+#   Layer scale (DeiT3 ls2, BEiT / CaiT gamma_2) is folded into the fc2 weight and bias rows; a row scale keeps the 2:4 pattern.
+#   A block stays in TensorRT if the next LayerNorm is not unique (last BEiT block, last CaiT trunk block) or its residual structure differs (CaiT class-attention blocks).
+#   LayerNorm weights go to data/allblk/<prefix>_bNN_ln2_{w,b}.bin (fp16), eps to _ln2_eps.bin (f32).
+#   SURG_LN1=1 (required) also absorbs the next LayerNorm as a second plugin output. SURG_PT=1 passes [N,B,D] tensors through explicit Transpose nodes.
 import os,sys,re,json,numpy as np,onnx,onnx_graphsurgeon as gs
 src,js,dst,minD=sys.argv[1:5]; minD=int(minD); P=sys.argv[5] if len(sys.argv)>5 else "mx"; J=json.load(open(js))
 def pack(W):
@@ -33,12 +32,12 @@ def co(n):
     raise KeyError(n.name)
 F=[n for n in g.nodes if re.search(r"/(mlp|mlp_channels)/fc1/MatMul$",n.name)]
 assert len(F)==len(J["mlps"]),(len(F),len(J["mlps"]))
-assert os.environ.get("SURG_LN1")=="1"   # 건너뛴 블록 판정이 LN1 흡수를 전제로 한다
-# 잔차 x 는 norm1 입력이다. 앞 블록 처리(SURG_LN1)가 다음 norm1 을 지우므로 먼저 모아 둔다.
+assert os.environ.get("SURG_LN1")=="1"   # the skipped-block test assumes LN1 absorption
+# The residual x is the norm1 input. Collect these first, because absorbing LN1 removes the next norm1.
 X1={n.name.rsplit("/",2)[0]:n.inputs[0] for n in g.nodes if n.op=="LayerNormalization" and n.name.endswith("/norm1/LayerNormalization")}
 os.makedirs("data/allblk",exist_ok=True); b=0; L=[]; SK=[]; NG=0
 for n in F:
-    pre=n.name[:-len("/fc1/MatMul")]; blk=pre.rsplit("/",1)[0]   # /blocks/blocks.i (ViT · DeiT) 또는 /stem.. 아닌 /blocks/blocks.i (Mixer)
+    pre=n.name[:-len("/fc1/MatMul")]; blk=pre.rsplit("/",1)[0]   # /blocks/blocks.i (ViT, DeiT, Mixer)
     W1=co(n).T.astype(np.float16).copy(); W2=co(N[pre+"/fc2/MatMul"]).T.astype(np.float16).copy(); h,d=W1.shape
     if d<minD or d%8 or W2.shape!=(d,h): continue
     try:
@@ -64,18 +63,18 @@ for n in F:
     A=dict(M1=int(h),K1=int(d),M2=int(d),K2=int(h),block=b,plugin_version="1",plugin_namespace="")
     pin=p_t
     if os.environ.get("SURG_PT")=="1" and J.get("batch",1)>1:
-        # 11/19 R2: proj 출력은 myelin 안에서 [N,B,D] 순서다. 그래프에 Transpose 를 넣어 플러그인이 [N,B,D] 로 받게 하면 myelin 의 ResTra 와 상쇄되길 기대한다.
+        # The proj output is in [N,B,D] order inside TensorRT. A Transpose in the graph lets the plugin take [N,B,D] and can cancel against the internal transpose.
         pin=gs.Variable(f"b{b}_pt",dtype=np.float32); g.nodes.append(gs.Node(op="Transpose",name=f"b{b}_ptr",attrs=dict(perm=[1,0,2]),inputs=[p_t],outputs=[pin]))
     outs=[Y]
     if os.environ.get("SURG_LN1")=="1":
-        # 11/19 RL: Y 를 받는 다음 LayerNormalization (다음 블록 norm1 또는 마지막 norm) 을 플러그인 두 번째 출력으로 흡수한다.
+        # Absorb the next LayerNormalization that consumes Y (norm1 of the next block or the final norm) as the second plugin output.
         LNs=[c for c in Y.outputs if c.op=="LayerNormalization"]; assert len(LNs)==1,[c.name for c in Y.outputs]; Ln=LNs[0]
         Ln.inputs[1].values.astype(np.float16).tofile(tag+"_ln1n_w.bin"); Ln.inputs[2].values.astype(np.float16).tofile(tag+"_ln1n_b.bin")
         np.array([Ln.attrs.get("epsilon",1e-5)],dtype=np.float32).tofile(tag+"_ln1n_eps.bin")
         Z=Ln.outputs[0]; Ln.outputs.clear(); Ln.inputs.clear()
-        # 11/19: [N,B,D] 로 쓰면 (SURG_ZT=1) myelin 이 QKV GEMM 을 batched 128x128 로 바꾸고 ResTraRes 3개를 넣어 블록당 +50 µs 나빠졌다. 기본은 [B,N,D].
+        # SURG_ZT=1 writes [N,B,D]; this made TensorRT pick a batched QKV GEMM with extra reshapes (slower), so the default is [B,N,D].
         if os.environ.get("SURG_ZT")=="1" and "/norm1/" in Ln.name and J.get("batch",1)>1:
-            # QKV 입력은 myelin 안에서 [N,B,D] 순서다. 플러그인이 [N,B,D] 로 쓰고 그래프에서 되돌린다 (myelin 의 Tra 와 상쇄 기대).
+            # The QKV input is in [N,B,D] order inside TensorRT. The plugin writes [N,B,D] and the graph transposes it back.
             Zt=gs.Variable(f"b{b}_zt",dtype=np.float32); A["zt"]=1
             g.nodes.append(gs.Node(op="Transpose",name=f"b{b}_ztr",attrs=dict(perm=[1,0,2]),inputs=[Zt],outputs=[Z])); outs.append(Zt)
         else: A["zt"]=0; outs.append(Z)
@@ -83,4 +82,4 @@ for n in F:
     L.append(int(d)); b+=1
 g.cleanup().toposort(); o=gs.export_onnx(g); big=sum(i.ByteSize() if hasattr(i,"ByteSize") else 0 for i in o.graph.initializer)>1.8e9
 onnx.save(o,dst,save_as_external_data=big,all_tensors_to_one_file=True,location=os.path.basename(dst)+".data")
-print("교체",b,"블록 (residual+LN2+MLP+residual)", "layer scale 곱함",NG,"TRT 에 둠",len(SK),SK)
+print("replaced",b,"blocks (residual+LN2+MLP+residual)", "layer scale folded",NG,"left in TRT",len(SK),SK)

@@ -1,19 +1,19 @@
 #!/bin/bash
-# build.sh <config> <tile...> — build the plugin .so for one model size and one or more tile configurations.
-#   config: rl:<S|B|L|H>:<NP> (vision FP16; NP = upper bound on batch x tokens: 6000, 25600 or 74000), f16gpt2:<NP>, f16glu:<NP>, i8:<size>:<NP>, i8glu:<NP>
-#   K5X="<extra -D flags>" K5TAG=<suffix> builds a variant into a separate folder. Output: kernel/so/<config>/<tile>/.../p.so
-#   (original development notes below, in Korean)
-# bk5.sh <구성> <타일...> — 11/22 단일 소스 k5 빌드. 모든 모델 · 정밀도 · 칩 공통. 칩 설정은 chip.env (각 칩 grid-1121/chip.env 와 같은 B_*).
-#   구성 (플래그는 기존 빌드 스크립트와 글자까지 같게 맞췄다 → SASS 비교로 기존 결과 유효성 확인, docs/최신/커널/2026-11-22_커널소스_단일화_k5.md):
-#     rl:<S|B|L|H>:<NP>   비전 FP16 (ViT · DeiT · CaiT · BEiT · Mixer channel MLP). RLW, fc2 256x128_s2 는 RLROTW.  ← grid-1121/build_grid.sh
-#     f16gpt2:<NP>        GPT-2 medium FP16 (FusedMlpR 4096/1024, RESLN 없음, GELU erf).                 ← llmgrid-1122/build.sh mlp
-#     f16glu:<NP>         Gemma-2B FP16 GeGLU (FusedMlpS, -DFC1_GEGLU, 차원은 플러그인 속성).           ← llmgrid-1122/build.sh glu (= swiglu-1112 build_glu.sh)
-#     i8:<vitL|deitB|gpt2m>:<NP>  INT8 I8LnMlpSparse (LN2+Q → fc1+tanh GELU+Q (FC1_DIRECT) → fc2+잔차).       ← uni-a6000-1120/build_uni.sh I8
-#     i8d:<...>:<NP>      위와 같고 fc2 만 dense (FC2_DENSE2, sparse 몫 대조).                            ← build_uni.sh I8D
-#     i8glu:<NP>          Gemma-2B INT8 I8RmsGluSparse (RMSNorm+Q → GeGLU fc1+Q → down+잔차, -DI8_GLU -DI8_RMS). 11/22 신규
-#   arch · ACC16 (5090) 는 chip.env 의 B_ARCH · B_XF. 5090 누산기 스필 수정은 ACC16 이면 자동 (K5_EPI_UNROLL).
-#   K5X=<추가 플래그> K5TAG=<폴더 접미사> (11/22, 예 K5X=-DSPLITK_RES K5TAG=skres).
-#   출력 so/<구성 경로>/<타일>/{k.o,p.so,log} (-Xptxas -v 로그). 이미 p.so 가 있으면 건너뜀. 동시 B_JOBS 개.
+# build.sh <config> <tile...> - build the plugin .so for one configuration and one or more tile configurations.
+#   One kernel source for every model, precision and GPU. Toolchain settings (B_*) come from ../env.sh.
+#   config:
+#     rl:<S|B|L|H>:<NP>           vision FP16 (ViT, DeiT, CaiT, BEiT, Mixer channel MLP). Variant RLW; fc2 256x128_s2 builds RLROTW.
+#     f16gpt2:<NP>                GPT-2 medium FP16 (FusedMlpR 4096/1024, no residual/LN in the plugin, erf GELU)
+#     f16glu:<NP>                 Gemma-2B FP16 GeGLU (FusedMlpS, -DFC1_GEGLU, dimensions are plugin attributes)
+#     i8:<vitL|deitB|gpt2m>:<NP>  INT8 I8LnMlpSparse (LN2+Q -> fc1 + tanh GELU + Q -> fc2 + residual)
+#     i8d:<...>:<NP>              same, with dense fc2 (-DFC2_DENSE2)
+#     i8glu:<NP>                  Gemma-2B INT8 I8RmsGluSparse (RMSNorm+Q -> GeGLU fc1 + Q -> down + residual)
+#   NP is the upper bound on rows (batch x tokens): 6000, 25600 or 74000.
+#   Tile: <fc1 tile>[s<stages>]_<fc2 tile>_s<stages>, for example 128x64s4_64x32_s3 (fc1 stages default to 3).
+#   B_ARCH and B_XF come from env.sh (RTX 5090: B_XF="-DACC16").
+#   K5X="<extra -D flags>" K5TAG=<suffix> builds a variant into a folder with that suffix (for example K5X=-DFC1_DENSE2 K5TAG=dn).
+#   I8XF="<extra INT8 flags>" I8XT=<path tag> does the same for the INT8 configurations.
+#   Output: so/<config path>/<tile>/.../{k.o,p.so,log} (log has ptxas -v output). Existing p.so is skipped. B_JOBS builds run in parallel.
 set -u; G=$(cd $(dirname $0) && pwd); source $G/../env.sh; cfg=$1; shift; cd $G/src
 export PATH=$(dirname $B_NVCC):$PATH LD_LIBRARY_PATH=$B_CUDALIB:$B_TRTLIB
 . k5/config.sh
@@ -31,12 +31,12 @@ one(){ n=$1; f1=${n%%_*}; s1=3; case $f1 in *s*) s1=${f1#*s}; f1=${f1%s*};; esac
     f16gpt2) NP=$a1; x="${B_XF:-}"; case $n in *_256x128_s2) x="$x $ROT";; esac; DM="-DMLP_M1=4096 -DMLP_K1=1024 -DMLP_M2=1024 -DMLP_K2=4096"; DATA=mx; O=$G/so/f16gpt2/$n/np$NP;;
     f16glu) NP=$a1; x="${B_XF:-} -DFC1_GEGLU"; case $n in *_256x128_s2) x="$x $ROT";; esac; DM=""; DATA=ll; CL=FusedMlpS; O=$G/so/f16glu/$n/np$NP;;
     i8|i8d) read H D <<<"${MD[$a1]}"; NP=$a2; x="-DMLP_INT8 -DFC1_DIRECT"; [ $kind = i8d ] && x="$x -DFC2_DENSE2"; o3="-O3 -ftz=true"; PC=k5/fused_mlp_i8_plugin.cpp; PX="-DWITH_LN"
-        x="$x ${I8XF:-}"   # 11/22 I8XF=<추가 플래그> I8XT=<경로 꼬리표> (INT8 batch 수정 시험: -DI8_FC1_SMEM0 · -DEPI_UNROLL). 비우면 기존과 같다
+        x="$x ${I8XF:-}"
         DM="-DMLP_M1=$H -DMLP_K1=$D -DMLP_M2=$D -DMLP_K2=$H"; DATA=mx; O=$G/so/$kind${I8XT:-}/$a1/$n/np$NP;;
     i8glu) NP=$a1; x="-DMLP_INT8 -DI8_GLU -DI8_RMS"; o3="-O3 -ftz=true"; PC=k5/fused_mlp_i8_plugin.cpp; PX="-DWITH_LN -DI8_GLU"
         DM="-DMLP_M1=32768 -DMLP_K1=2048 -DMLP_M2=2048 -DMLP_K2=16384"; DATA=mx; O=$G/so/i8glu/$n/np$NP;;
-    *) echo "구성 $cfg?"; return 1;; esac
-  x="$x ${K5X:-}"; [ -n "${K5TAG:-}" ] && O=${O}_${K5TAG}   # 11/22: 추가 플래그 K5X (예 -DSPLITK_RES), 출력 폴더 접미사 K5TAG
+    *) echo "unknown config $cfg"; return 1;; esac
+  x="$x ${K5X:-}"; [ -n "${K5TAG:-}" ] && O=${O}_${K5TAG}
   [ -f $O/p.so ] && return 0; mkdir -p $O
   DF="-DMLP_CLASS=$CL -DMLP_DATA=\\\"$DATA\\\" $DM -DN_PAD_MAX=$NP"
   eval $B_NVCC ${B_CCBIN:+-ccbin $B_CCBIN} -arch=$B_ARCH -std=c++17 $o3 -Xptxas -v $PAPER_BASE $F $(tf $f1 1) $(tf $f2 2) -DST1=$s1 -DST2=$s $x $DF -Xcompiler -fPIC -c $inc k5/fused_mlp.cu -o $O/k.o > $O/log 2>&1 &&

@@ -1,8 +1,6 @@
 #!/bin/bash
-# warm.sh <key> — heat the GPU for 30 s, then log the SM clock once per second to res/<key>.clk.csv in the background (prints the logger pid).
-#   (original development notes below, in Korean)
-# warm.sh <키> — 11/21 grid: 칸 시작 전 GPU 를 30 s matmul 로 데우고, 측정 동안 SM 클럭을 res/<키>.clk.csv 에 1 s 마다 남긴다 (백그라운드, pid 를 출력).
-#   Orin 은 nvidia-smi 가 없어 devfreq cur_freq (Hz) 를 남긴다. 끝낼 때 kill <pid>.
+# warm.sh <key> — heat the GPU with 30 s of matmul, then log the SM clock once per second to res/<key>.clk.csv in the background and print the logger pid.
+#   Without nvidia-smi (Orin) the devfreq cur_freq (Hz) is logged. Stop the logger with kill <pid>.
 G=$(cd $(dirname $0) && pwd); source $G/../env.sh; eval "$ENVCMD" > /dev/null 2>&1; k=$1
 $PY -c "import torch,time;a=torch.randn(4096,4096,device='cuda',dtype=torch.half);t=time.time()
 while time.time()-t<30: a@a

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-# rg4n.py <plan> <plugin.so> <out.pt> — fixed-iteration runner used under nsys / ncu (RG_N iterations, WARM seconds of warm-up).
-#   (original development notes below, in Korean)
-# rg4n.py <plan> <so> <out.pt> — 11/22 nsys 용. eager 로 정확히 RG_N 회 (기본 200) 실행 (WARM 초 데우기 후). 커널 수를 회당으로 나누려고 반복 수를 고정한다.
+# rg4n.py <plan> <plugin.so> <out.pt> — fixed-iteration runner for nsys / ncu: after WARM seconds of warm-up, run exactly RG_N plain (non-graph) inferences (default 200),
+#   so that kernel counts can be divided per inference.
 import ctypes,sys,os,time,torch,tensorrt as trt
 plan,so,out=sys.argv[1:4]; N=int(os.environ.get("RG_N","200"))
 lg=trt.Logger(trt.Logger.ERROR); ctypes.CDLL(so); trt.init_libnvinfer_plugins(lg,"")

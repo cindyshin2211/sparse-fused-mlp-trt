@@ -1,7 +1,7 @@
-// fused_mlp_i8_plugin.cpp — 11/20 INT8 sparse MLP TRT 플러그인 (IPluginV3). 커널은 fused_mlp.cu 의 MLP_INT8 구간 (FP16 과 같은 메인 루프 템플릿).
-//   ONNX op 이름 I8MlpSparse, -DWITH_LN 이면 I8LnMlpSparse (LN2+Q 까지, 입력 x1 하나). 이전 i8fc2-a6000-1120/i8mlp_plugin.cpp.
-//   가중치: $I8MLP_DIR/b<block>.{w1,a1,b1,q,w2,s2,b2} (surg9.py)
-//   속성 ln1 (WITH_LN 전용, 11/20): 0 = 출력 하나 · 1 = 두 번째 출력이 다음 블록 LN1 + QKV 양자화 (INT8) · 2 = 다음 LN1 f16. 가중치 .g1 .be1 (f16), .li1 (1/QKV act_scale)
+// fused_mlp_i8_plugin.cpp - INT8 sparse MLP TensorRT plugin (IPluginV3). The kernels are the MLP_INT8 section of fused_mlp.cu (same main-loop template as FP16).
+//   ONNX op name I8MlpSparse; with -DWITH_LN it is I8LnMlpSparse (includes LN2 + quantize, single input x1).
+//   Weights: $I8MLP_DIR/b<block>.{w1,a1,b1,q,w2,s2,b2}
+//   Attribute ln1 (WITH_LN only): 0 = one output, 1 = second output is the next block LN1 + QKV quantization (INT8), 2 = next LN1 in f16. Weights .g1 .be1 (f16), .li1 (1/QKV act_scale)
 #include <NvInferRuntime.h>
 #include <cuda_fp16.h>
 #include <cstring>
@@ -19,27 +19,27 @@ extern "C" int i8mlp_run_ln(I8Mlp* o, const __half* x1, __half* out, int N, cuda
 extern "C" int i8mlp_init_ln1(I8Mlp* o, const __half* g, const __half* b, float inv, float eps);
 extern "C" int i8mlp_run_ln1(I8Mlp* o, const __half* x1, __half* out, void* z, int zq, int N, cudaStream_t st, void* ws);
 #ifdef I8_PROJ
-// 11/22 -DI8_PROJ: 속성 proj=1 이면 입력 둘 (x = 블록 입력 잔차 f16, a8 = attn proj 입력 INT8). proj + bias + 잔차 + LN2 ~ fc2 잔차를 모두 플러그인에서.
-//   가중치 b<NN>.{w3 (int8 [D,D] 출력x입력), s3 (f32 [D]), b3 (f16 [D])} (i8bat-1122/surg_proj.py)
+// -DI8_PROJ: with attribute proj=1 there are two inputs (x = block input residual in f16, a8 = attn proj input in INT8). proj + bias + residual + LN2 through the fc2 residual all run in the plugin.
+//   Weights b<NN>.{w3 (int8 [D,D], output x input), s3 (f32 [D]), b3 (f16 [D])}
 extern "C" int i8mlp_init_proj(I8Mlp* o, const int8_t* W3, const float* s3, const __half* b3);
 extern "C" int i8mlp_run_proj(I8Mlp* o, const __half* x, const int8_t* a8, __half* out, int N, cudaStream_t st, void* ws);
 #endif
 #ifdef I8_RADD
-// 11/22 -DI8_RADD: 속성 radd=1 이면 입력 둘 (x = 블록 입력 잔차, p = attn proj 출력 (bias 포함)). 플러그인이 x1 = x + p 를 LN2 커널에서 한다 (TRT 의 proj 뒤 CasAddAdd 커널을 없앤다).
+// -DI8_RADD: with attribute radd=1 there are two inputs (x = block input residual, p = attn proj output including bias). The plugin computes x1 = x + p in the LN2 kernel (removes the add kernel TensorRT runs after proj).
 extern "C" int i8mlp_run_ln_add(I8Mlp* o, const __half* x, const __half* p, __half* out, int N, cudaStream_t st, void* ws);
-// radd=2: 두 번째 입력 p 는 proj MatMul 출력 (bias 전, f32). bias 는 b<NN>.b3 (f16). s = x + (f16(p) + bias)
+// radd=2: the second input p is the proj MatMul output (before bias, f32). The bias is b<NN>.b3 (f16). s = x + (f16(p) + bias)
 extern "C" int i8mlp_init_pbias(I8Mlp* o, const __half* b);
 extern "C" int i8mlp_run_ln_addf(I8Mlp* o, const __half* x, const float* p, __half* out, int N, cudaStream_t st, void* ws);
 #endif
 #ifdef I8_FC2ONLY
-// 11/23 -DI8_FC2ONLY (WITH_LN 없이): I8Fc2Sparse — 입력 INT8 [.., H] (TRT fc1+GELU+Q 출력), 출력 f16 [.., D]. TRT FcCasAdd 자리만 바꾼다.
+// -DI8_FC2ONLY (without WITH_LN): I8Fc2Sparse - input INT8 [.., H] (output of the TensorRT fc1 + GELU + Q), output f16 [.., D]. Replaces only the TensorRT fc2 + add kernel.
 extern "C" int i8mlp_run_fc2(I8Mlp* o, const int8_t* h, __half* out, int N, cudaStream_t st);
 #define I8_PNAME "I8Fc2Sparse"
 #elif defined(WITH_LN) && defined(I8_GLU)
-#define I8_PNAME "I8RmsGluSparse"  // 11/22 k5 Gemma: RMSNorm+Q → GeGLU fc1 (gate·up 섞은 [2h,d]) → down + 잔차
+#define I8_PNAME "I8RmsGluSparse"  // Gemma: RMSNorm+Q -> GeGLU fc1 (gate and up interleaved, [2h,d]) -> down + residual
 #define I8_R1 2
 #elif defined(WITH_LN)
-#define I8_PNAME "I8LnMlpSparse"   // LN2+Q 까지 (입력 x1 하나)
+#define I8_PNAME "I8LnMlpSparse"   // includes LN2 + Q (single input x1)
 #else
 #define I8_PNAME "I8MlpSparse"
 #endif
@@ -48,7 +48,7 @@ extern "C" int i8mlp_run_fc2(I8Mlp* o, const int8_t* h, __half* out, int N, cuda
 #endif
 namespace { constexpr const char* kNAME = I8_PNAME; constexpr const char* kVER = "1";
 template <class T> std::vector<T> rd(const std::string& p, size_t n) { std::vector<T> v(n); FILE* f = fopen(p.c_str(), "rb");
-  if (!f || fread(v.data(), sizeof(T), n, f) != n) { fprintf(stderr, "I8MlpSparse: %s 읽기 실패\n", p.c_str()); v.clear(); } if (f) fclose(f); return v; } }
+  if (!f || fread(v.data(), sizeof(T), n, f) != n) { fprintf(stderr, "I8MlpSparse: failed to read %s\n", p.c_str()); v.clear(); } if (f) fclose(f); return v; } }
 class I8MlpPlugin : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
 public:
   I8MlpPlugin(int M, int K, int blk, int ln1 = 0, int radd = 0, int proj = 0) : M_(M), K_(K), blk_(blk), ln1_(ln1), radd_(radd), proj_(proj) {}
@@ -71,7 +71,7 @@ public:
 #else
     out[0] = in[1];
 #endif
-    return 0; }   // 출력 모양 = 잔차 모양
+    return 0; }   // output shape = residual shape
   bool supportsFormatCombination(int32_t pos, const DynamicPluginTensorDesc* io, int32_t, int32_t) noexcept override {
     const auto& d = io[pos].desc; if (d.format != TensorFormat::kLINEAR) return false;
 #ifdef WITH_LN
@@ -85,12 +85,12 @@ public:
   }
   int32_t configurePlugin(const DynamicPluginTensorDesc*, int32_t, const DynamicPluginTensorDesc*, int32_t) noexcept override { return 0; }
   size_t getWorkspaceSize(const DynamicPluginTensorDesc* in, int32_t, const DynamicPluginTensorDesc*, int32_t) const noexcept override {
-    size_t n = 1; for (int i = 0; i < in[0].max.nbDims - 1; i++) n *= in[0].max.d[i]; return (n + 128) * K_ + (n + 128) * M_ + 1024; }   // 행을 타일 배수 (≤128) 로 올려 잡는다
+    size_t n = 1; for (int i = 0; i < in[0].max.nbDims - 1; i++) n *= in[0].max.d[i]; return (n + 128) * K_ + (n + 128) * M_ + 1024; }   // rows are rounded up to a tile multiple (<= 128)
   int32_t onShapeChange(const PluginTensorDesc*, int32_t, const PluginTensorDesc*, int32_t) noexcept override { return 0; }
   IPluginV3* attachToContext(IPluginResourceContext*) noexcept override {
     auto* p = new I8MlpPlugin(M_, K_, blk_, ln1_, radd_, proj_);
     const char* e = getenv("I8MLP_DIR"); std::string d = e ? e : "/dev/shm/i8mlpw"; char t[64]; snprintf(t, sizeof t, "/b%02d", blk_);
-    // M_ = D (모델 폭), K_ = H (은닉 폭)
+    // M_ = D (model width), K_ = H (hidden width)
     auto w1 = rd<int8_t>(d + t + ".w1", (size_t)I8_R1 * K_ * M_); auto a1 = rd<float>(d + t + ".a1", I8_R1 * K_); auto b1 = rd<float>(d + t + ".b1", I8_R1 * K_);
     auto qq = rd<float>(d + t + ".q", 1); auto w2 = rd<int8_t>(d + t + ".w2", (size_t)M_ * K_); auto s2 = rd<float>(d + t + ".s2", M_); auto b2 = rd<__half>(d + t + ".b2", M_);
     if (w1.empty() || a1.empty() || b1.empty() || qq.empty() || w2.empty() || s2.empty() || b2.empty()) { delete p; return nullptr; }
@@ -98,7 +98,7 @@ public:
     if (!p->op_) { delete p; return nullptr; }
 #ifdef WITH_LN
     { auto g = rd<__half>(d + t + ".g", M_); auto be = rd<__half>(d + t + ".be", M_); auto li = rd<float>(d + t + ".li", 1);
-      float eps = 1e-6f; { FILE* fe = fopen((d + t + ".eps").c_str(), "rb"); if (fe) { if (fread(&eps, 4, 1, fe) != 1) eps = 1e-6f; fclose(fe); } }   // 11/22 k5: LN eps 파일 (GPT-2 1e-5, Gemma 1e-6), 없으면 ViT 1e-6
+      float eps = 1e-6f; { FILE* fe = fopen((d + t + ".eps").c_str(), "rb"); if (fe) { if (fread(&eps, 4, 1, fe) != 1) eps = 1e-6f; fclose(fe); } }   // LN eps file (GPT-2 1e-5, Gemma 1e-6); defaults to 1e-6 (ViT) if missing
       if (g.empty() || be.empty() || li.empty() || i8mlp_init_ln(p->op_, g.data(), be.data(), li[0], eps)) { delete p; return nullptr; } }
 #ifdef I8_RADD
     if (radd_ == 2) { auto b3 = rd<__half>(d + t + ".b3", M_); if (b3.empty() || i8mlp_init_pbias(p->op_, b3.data())) { delete p; return nullptr; } }

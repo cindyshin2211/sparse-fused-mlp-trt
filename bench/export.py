@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-# export.py <timm name> <out.onnx> <out.json> [img size] — load pretrained weights, prune MLP fc1/fc2 to 2:4, export ONNX.
-#   BATCH=<n> fixes the batch size. SF=1 SFA=A exports the sequence-first graph ([N,B,D] residual stream).
-#   (original development notes below, in Korean)
-# export.py <timm이름> <out.onnx> <out.json> [img] — 사전학습 가중치(없으면 무작위) → MLP fc1 · fc2 2:4 프루닝 → ONNX.
-# BATCH=<n> (기본 1) 이면 입력 batch 를 n 으로 고정해 내보낸다 (선택기 batch 축). 플러그인은 batch × 토큰 행을 한 GEMM 으로 푼다.
+# export.py <timm name> <out.onnx> <out.json> [img size] — load pretrained weights (random if unavailable), prune MLP fc1/fc2 to 2:4, export ONNX.
+#   BATCH=<n> (default 1) fixes the batch size; the plugin runs all batch x token rows as one GEMM.
+#   SF=1 SFA=A exports the sequence-first graph ([N,B,D] residual stream).
 import sys,json,os,torch,timm,torch.nn as nn
 name,out,js=sys.argv[1:4]; kw={}
 if len(sys.argv)>4: kw["img_size"]=int(sys.argv[4])
 try: m=timm.create_model(name,pretrained=True,**kw).eval(); pre=True
 except Exception as e:
-    print("pretrained 실패",str(e)[:100]); torch.manual_seed(0); m=timm.create_model(name,pretrained=False,**kw).eval(); pre=False
+    print("pretrained weights unavailable",str(e)[:100]); torch.manual_seed(0); m=timm.create_model(name,pretrained=False,**kw).eval(); pre=False
 
-# 11/22 SF=1: 토큰 순서를 [N,B,D] (seq-first) 로 바꿔 내보낸다. TRT myelin 이 안에서 쓰는 순서와 같아 플러그인 경계 transpose 를 없애려는 것.
-#   VisionTransformer 계열: Attention 의 reshape/permute 만 바꾸고, 블록 앞 · 마지막 norm 뒤에 transpose 한 번씩. (11/23 BEiT · CaiT 분기 추가 — 아래)
+# SF=1: export the sequence-first graph, with the residual stream in [N,B,D] token order. TensorRT uses this order internally,
+#   so the transposes at the plugin boundary disappear. VisionTransformer models: only the reshape/permute inside Attention changes,
+#   with one transpose before the blocks and one after the final norm. BEiT and CaiT are handled by the branch below.
 import timm.models.vision_transformer as _V, timm.models.beit as _BE, timm.models.cait as _CA
 if os.environ.get("SF")=="1" and isinstance(m,(_BE.Beit,_CA.Cait)):
-    # 11/23 BEiT · CaiT seq-first (VisionTransformer 경로와 같은 생각: 잔차 흐름 [N,B,D], attention 만 [B*H,N,dh] bmm). SFA=A: b1 은 원 attention 을 transpose 로 감쌈 (SF2), b>=2 는 bmm (SF4 식).
+    # BEiT / CaiT sequence-first: residual stream [N,B,D], attention as [B*H,N,dh] bmm. SFA=A: batch 1 wraps the original attention in transposes, batch >= 2 uses bmm.
     import types,torch.nn.functional as F
     b1=os.environ.get("SFA","A")=="A" and int(os.environ.get("BATCH","1"))==1
     def _qkv_beit(self,x):
@@ -50,7 +49,7 @@ if os.environ.get("SF")=="1" and isinstance(m,(_BE.Beit,_CA.Cait)):
         return self.norm(x).transpose(0,1)
     def cff(self,x):
         x=self.patch_embed(x); x=x+self.pos_embed; x=self.pos_drop(x)
-        x=self.blocks(x.transpose(0,1)).transpose(0,1)   # LayerScaleBlock (patch 토큰) 만 seq-first, class-attention 블록은 원래대로
+        x=self.blocks(x.transpose(0,1)).transpose(0,1)   # only the LayerScaleBlocks (patch tokens) are sequence-first; class-attention blocks are unchanged
         c=self.cls_token.expand(x.shape[0],-1,-1)
         for blk in self.blocks_token_only: c=blk(x,c)
         return self.norm(torch.cat((c,x),dim=1))
@@ -61,7 +60,7 @@ if os.environ.get("SF")=="1" and isinstance(m,(_BE.Beit,_CA.Cait)):
         if isinstance(mod,_CA.TalkingHeadAttn): mod.forward=types.MethodType(caf,mod)
     m.forward_features=types.MethodType(bff if isinstance(m,_BE.Beit) else cff,m)
     with torch.no_grad(): r1=m(xt)
-    print("SF(BEiT/CaiT) 확인 max|d|",(r0-r1).abs().max().item(),"rel",((r0-r1).norm()/r0.norm()).item())
+    print("SF(BEiT/CaiT) check max|d|",(r0-r1).abs().max().item(),"rel",((r0-r1).norm()/r0.norm()).item())
 elif os.environ.get("SF")=="1":
     import types,torch.nn.functional as F, timm.models.vision_transformer as V
     assert isinstance(m,V.VisionTransformer),type(m)
@@ -73,15 +72,15 @@ elif os.environ.get("SF")=="1":
             q=q*self.scale; a=(q@k.transpose(-2,-1)).softmax(dim=-1); x=a@v
         x=x.permute(2,0,1,3).reshape(N,B,self.attn_dim); x=self.norm(x); x=self.proj(x); return self.proj_drop(x)
 
-    # SFA=A (11/22 통합판): b1 은 SF2 (원래 attention 을 transpose 로 감쌈, b1 에선 transpose 가 reshape 라 원본 그래프와 같은 qkv 융합), b>=2 는 SF4
+    # SFA=A: batch 1 uses variant 2 (the original attention wrapped in transposes; at batch 1 the transpose is a reshape, so qkv fuses as in the original graph), batch >= 2 uses variant 4
     if os.environ.get("SFA")=="A": os.environ["SFA"]="1" if int(os.environ.get("BATCH","1"))==1 else "3"
     if os.environ.get("SFA")=="1":
-        # SF2: attention 안은 원래 [B,N,D] 그대로 (myelin mha 패턴 유지), 앞뒤에서 transpose 만 — myelin 이 자기 내부 [N,B,D] 와 상쇄하길 기대
+        # variant 2: attention stays [B,N,D] inside (keeps the TensorRT multi-head-attention pattern); transposes only before and after
         o_af=V.Attention.forward
         def af(self,x,attn_mask=None,is_causal=False): return o_af(self,x.transpose(0,1)).transpose(0,1)
 
     if os.environ.get("SFA")=="2":
-        # SF3: qkv · proj GEMM 은 [N,B] 행 그대로, transpose 는 qkv 출력 직후 · proj 입력 직전 (attention reshape 쪽) 에만.
+        # variant 3: the qkv and proj GEMMs keep [N,B] rows; transposes only right after the qkv output and right before the proj input
         def af(self,x,attn_mask=None,is_causal=False):
             N,B,C=x.shape; assert getattr(self,"gate",None) is None
             qkv=self.qkv(x).transpose(0,1).reshape(B,N,3,self.num_heads,self.head_dim).permute(2,0,3,1,4); q,k,v=qkv.unbind(0); q,k=self.q_norm(q),self.k_norm(k)
@@ -91,7 +90,7 @@ elif os.environ.get("SF")=="1":
             x=x.transpose(1,2).reshape(B,N,self.attn_dim); x=self.norm(x); x=x.transpose(0,1); x=self.proj(x); return self.proj_drop(x)
 
     if os.environ.get("SFA") in ("3","4"):
-        # SF4/5: nn.MultiheadAttention (batch_first=False) 식 seq-first. 3: [B*H,N,dh] bmm + softmax (손으로), 4: sdpa 에 [B,H,N,dh] (reshape(N,B,H,dh).permute(1,2,0,3))
+        # variants 4/5: sequence-first in the style of nn.MultiheadAttention (batch_first=False). 3: hand-written [B*H,N,dh] bmm + softmax, 4: scaled_dot_product_attention on [B,H,N,dh] (reshape(N,B,H,dh).permute(1,2,0,3))
         mode=os.environ.get("SFA")
         def af(self,x,attn_mask=None,is_causal=False):
             N,B,C=x.shape; H=self.num_heads; dh=self.head_dim; assert getattr(self,"gate",None) is None
@@ -115,7 +114,7 @@ elif os.environ.get("SF")=="1":
         if isinstance(mod,V.Attention): mod.forward=types.MethodType(af,mod)
     m.forward_features=types.MethodType(ff,m)
     with torch.no_grad(): r1=m(xt)
-    print("SF 확인 max|d|",(r0-r1).abs().max().item(),"rel",((r0-r1).norm()/r0.norm()).item())
+    print("SF check max|d|",(r0-r1).abs().max().item(),"rel",((r0-r1).norm()/r0.norm()).item())
 def prune(w):
     o,K=w.shape; g=w.detach().reshape(o,K//4,4); i=g.abs().argsort(-1,descending=True)[...,2:]; k=torch.ones_like(g); k.scatter_(-1,i,0.0); return (g*k).reshape(o,K)
 S=[]; H=[]
@@ -133,7 +132,7 @@ with torch.no_grad(): m(x)
 x=torch.randn(int(os.environ.get("BATCH","1")),*sz)
 for h in H: h.remove()
 import contextlib
-with (torch.no_grad() if os.environ.get("EXPNG") else contextlib.nullcontext()):   # 11/22: vitL384 b128 는 grad 켜진 추적이 122.6G 로 OOM
+with (torch.no_grad() if os.environ.get("EXPNG") else contextlib.nullcontext()):   # EXPNG=1 traces without gradients (large models at large batch run out of host memory otherwise)
     torch.onnx.export(m,x,out,input_names=["input"],output_names=["output"],opset_version=17,do_constant_folding=True,dynamo=False)
 json.dump(dict(name=name,pretrained=pre,img=sz,batch=int(os.environ.get("BATCH","1")),params=sum(p.numel() for p in m.parameters()),mlps=[dict(n=a,shape=b) for a,b in S]),open(js,"w"))
 print(name,"pretrained",pre,"mlp",len(S),"onnx",os.path.getsize(out)//10**6,"MB")

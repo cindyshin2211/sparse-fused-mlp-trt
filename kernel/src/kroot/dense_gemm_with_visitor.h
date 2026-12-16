@@ -1,5 +1,5 @@
-// dense_gemm_with_visitor.h — sparse_gemm_with_visitor_splitk.h 와 같은 구조의 dense 커널 (2^3 요인 실험의 sparse=끔 경로).
-//   같은 직접 에필로그 (Fc2DirectEpi) · 같은 ThreadblockSwizzle · 같은 타일 · 스테이지를 쓰고, 메인루프만 DefaultMma (dense) 다.
+// dense_gemm_with_visitor.h - dense kernel with the same structure as sparse_gemm_with_visitor_splitk.h (the dense arm of the ablation).
+//   Same direct epilogue (Fc2DirectEpi), ThreadblockSwizzle, tile and stage count. Only the main loop is DefaultMma (dense).
 #pragma once
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/gemm.h"

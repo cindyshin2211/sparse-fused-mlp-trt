@@ -1,5 +1,5 @@
-// fused_mlp_plugin.cpp — fc1+GELU+fc2 융합 TensorRT 플러그인. 모든 모델 공용.
-//   노드명 = MLP_CLASS (ONNX op 이름). 입력 [.,K1] → 출력 [.,M2].
+// fused_mlp_plugin.cpp - TensorRT plugin for the fused fc1 + GELU + fc2 block. Shared by all models.
+//   Node name = MLP_CLASS (ONNX op name). Input [.,K1] -> output [.,M2].
 #include "fused_mlp.h"
 #include <NvInferRuntime.h>
 #include <cstring>
@@ -49,11 +49,11 @@ public:
     return 0; }
   int32_t getOutputShapes(const DimsExprs* in,int32_t,const DimsExprs*,int32_t,
                           DimsExprs* out,int32_t,IExprBuilder& eb) noexcept override {
-    // 입력 [.., K1] → 출력 [.., M2].  선행 차원 유지, 마지막 축 K1→M2.
+    // Input [.., K1] -> output [.., M2]. Leading dimensions are kept, the last axis goes K1 -> M2.
 #ifdef MLP_RESLN
-    const DimsExprs& src=in[1];   // 출력 배치 = residual x
+    const DimsExprs& src=in[1];   // output layout = residual x
 #ifdef MLP_LN1
-    // 두 번째 출력 = 다음 LN1. zt_ 면 [N,B,D] (myelin 의 QKV 입력 순서)
+    // Second output = LN1 of the next block. With zt_ it is [N,B,D] (the order TensorRT uses for the QKV input).
     out[1].nbDims=src.nbDims; for(int i=0;i<src.nbDims;i++) out[1].d[i]=src.d[i];
     if(zt_ && src.nbDims==3){ out[1].d[0]=src.d[1]; out[1].d[1]=src.d[0]; }
     out[1].d[src.nbDims-1]=eb.constant(M2_);
@@ -81,7 +81,7 @@ public:
                   const void* const* inputs,void* const* outputs,void*,cudaStream_t stream) noexcept override {
     int N=1; for(int i=0;i<inDesc[0].dims.nbDims-1;i++) N*=inDesc[0].dims.d[i];
 #ifdef MLP_RESLN
-        { const auto& dp=inDesc[0].dims; const auto& dx=inDesc[1].dims;   // p [N,B,D] 이고 x [B,N,D] 이면 p 를 전치해 읽는다
+        { const auto& dp=inDesc[0].dims; const auto& dx=inDesc[1].dims;   // if p is [N,B,D] and x is [B,N,D], read p transposed
           const bool tr=dp.nbDims==3 && dx.nbDims==3 && dp.d[0]==dx.d[1] && dp.d[1]==dx.d[0] && dx.d[0]>1;
           const int B_=dx.nbDims==3? dx.d[0]:1, N_=dx.nbDims==3? dx.d[1]:N;
 #ifdef MLP_LN1

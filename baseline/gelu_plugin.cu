@@ -1,6 +1,6 @@
-// gelu_plugin.cu — 11/28 ISPASS RQ1 "깨끗한 B": GELU 만 하는 원소별 TRT 플러그인 (IPluginV3, 노드 이름 GeluAsPlugin).
-//   fc1 뒤 GELU 부분 그래프를 이 노드로 바꾸면 TRT 가 GELU 를 GEMM 에 융합할 수 없어, 추가 출력 없이 융합이 끊긴다.
-//   식: A&S 7.1.25 erf (k5 gelu_fast.h GeluAS 와 같음 = TRT 융합 커널 식). FP16 · FP32 입력, 출력은 입력과 같은 형.
+// gelu_plugin.cu - element-wise GELU as a standalone TensorRT plugin (IPluginV3, node name GeluAsPlugin).
+//   Replacing the GELU subgraph after fc1 with this node keeps TensorRT from fusing GELU into the GEMM, without adding a network output.
+//   Formula: A&S 7.1.25 erf (same as GeluAS in gelu_fast.h and as the TensorRT fused kernel). FP16 or FP32 input, output has the input type.
 #include <NvInferRuntime.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -12,7 +12,7 @@ __device__ __forceinline__ float g_rcp(float x){ float y; asm volatile("rcp.appr
 __device__ __forceinline__ float g_ex2(float x){ float y; asm volatile("ex2.approx.ftz.f32 %0, %1;":"=f"(y):"f"(x)); return y; }
 __device__ __forceinline__ float gelu_as(float x){ float z=x*0.70710678f, a=fabsf(z); float t=g_rcp(1.f+0.47047f*a), e=g_ex2(-1.44269502f*z*z);
   float c=t*(0.3480242f+t*(-0.0958798f+t*0.7478556f))*e; return 0.5f*x*(x<0.f? c : 2.f-c); }
-__global__ void gelu_h8(const uint4* __restrict__ in, uint4* __restrict__ out, long n8){   // 8개 half 씩 (16 B)
+__global__ void gelu_h8(const uint4* __restrict__ in, uint4* __restrict__ out, long n8){   // 8 halves at a time (16 B)
   for(long i=blockIdx.x*(long)blockDim.x+threadIdx.x;i<n8;i+=(long)gridDim.x*blockDim.x){ uint4 v=in[i]; __half2* h=reinterpret_cast<__half2*>(&v);
 #pragma unroll
     for(int j=0;j<4;j++){ float2 f=__half22float2(h[j]); h[j]=__floats2half2_rn(gelu_as(f.x),gelu_as(f.y)); } out[i]=v; } }
@@ -34,7 +34,7 @@ public:
   int32_t getOutputShapes(const DimsExprs* in,int32_t,const DimsExprs*,int32_t,DimsExprs* out,int32_t,IExprBuilder&) noexcept override { out[0]=in[0]; return 0; }
   bool supportsFormatCombination(int32_t pos,const DynamicPluginTensorDesc* io,int32_t,int32_t) noexcept override {
     const auto& d=io[pos].desc; if(d.format!=TensorFormat::kLINEAR) return false;
-    if(pos==0) return d.type==DataType::kHALF || d.type==DataType::kFLOAT;   // FP16 우선 (TRT 가 고름)
+    if(pos==0) return d.type==DataType::kHALF || d.type==DataType::kFLOAT;   // FP16 preferred (TensorRT chooses)
     return d.type==io[0].desc.type; }
   int32_t configurePlugin(const DynamicPluginTensorDesc*,int32_t,const DynamicPluginTensorDesc*,int32_t) noexcept override { return 0; }
   size_t getWorkspaceSize(const DynamicPluginTensorDesc*,int32_t,const DynamicPluginTensorDesc*,int32_t) const noexcept override { return 0; }

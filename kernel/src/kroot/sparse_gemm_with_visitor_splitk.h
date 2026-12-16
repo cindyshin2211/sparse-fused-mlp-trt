@@ -1,5 +1,5 @@
-// sparse_gemm_with_visitor_splitk.h — CUTLASS gemm/kernel/sparse_gemm_with_visitor.h (v4.5.0-20-gcf064d2e) 사본.
-//   바뀐 곳은 tb_offset_E 한 줄뿐이다 (split-K 의 k>=1 조각 메타 위치). 클래스 이름에 SplitK 를 붙였다.
+// sparse_gemm_with_visitor_splitk.h - copy of CUTLASS gemm/kernel/sparse_gemm_with_visitor.h (v4.5.0-20-gcf064d2e).
+//   Changes: tb_offset_E (metadata position of split-K partitions k >= 1), an optional epilogue prefetch hook, and the SplitK class name.
 
 /***************************************************************************************************
  * Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -155,9 +155,9 @@ struct SparseGemmWithEpilogueVisitorSplitK : public SparseGemm<Mma_, Epilogue_, 
       threadblock_tile_offset.n() * Mma::Shape::kN
     };
 
-    // ★ 수정: E(meta) 텐서의 열 단위는 ElementE 하나 = kElementsPerElementE 개의 압축 A 열이다.
-    //   upstream 은 / kSparse 까지만 나눠서 k 조각 >= 1 의 메타 시작 위치가 kElementsPerElementE 배 어긋난다
-    //   (extent 는 아래처럼 / kSparse / kElementsPerElementE 로 준다). split-K 를 쓰지 않으면 k=0 이라 드러나지 않는다.
+    // Modified: one column of the E (metadata) tensor is one ElementE = kElementsPerElementE compressed A columns.
+    //   Upstream divides only by kSparse, so for split-K partitions k >= 1 the metadata start is off by a factor of kElementsPerElementE
+    //   (the extent below is / kSparse / kElementsPerElementE). Without split-K, k = 0 and the difference does not show.
     cutlass::MatrixCoord tb_offset_E{
       threadblock_tile_offset.m() * Mma::Shape::kM,
       threadblock_tile_offset.k() * params.gemm_k_size / kSparse / kElementsPerElementE,
@@ -205,7 +205,7 @@ struct SparseGemmWithEpilogueVisitorSplitK : public SparseGemm<Mma_, Epilogue_, 
     //
 
 #ifdef I8_EPF
-    // 11/25 -DI8_EPF: epilogue 가 prefetch(params, tile, thread, warp, lane) 를 가지면 메인 루프 전에 부른다 (bias · scale 줄을 L1 으로 미리 당김).
+    // -DI8_EPF: if the epilogue has prefetch(params, tile, thread, warp, lane), call it before the main loop (pulls the bias and scale rows into L1).
     if constexpr(k5_has_pf<Epilogue>::value) Epilogue::prefetch(params.output_op, threadblock_tile_offset, thread_idx, warp_idx, lane_idx);
 #endif
     // Construct thread-scoped matrix multiply

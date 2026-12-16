@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-# acc5.py <plan> <plugin.so or -> <timm name> <ImageNet val dir> <out prefix> — top-1 / top-5 accuracy of an engine.
-#   (original development notes below, in Korean)
-# acc5.py <plan> <so|-> <timm 이름> <val 폴더> <out 접두> — 11/24 (ISPASS 정확도 · k5 커널): ImageNet val top-1 / top-5.
-#   paper_experiments/accuracy_impact/eval_trt.py 와 같은 전처리 (timm resolve_data_config + create_transform) · 라벨 (ImageFolder 폴더 순서) 인데
-#   pycuda 대신 torch 버퍼를 쓴다 (그리드 환경). 마지막 묶음은 0 으로 채우고 결과에서 뺀다. 예측 top-5 를 npy 로 남긴다.
+# acc5.py <plan> <plugin.so or -> <timm name> <ImageNet val dir> <out prefix> — top-1 / top-5 accuracy of an engine on the ImageNet validation set.
+#   Preprocessing follows timm (resolve_data_config + create_transform); labels follow the ImageFolder directory order.
+#   The last batch is zero-padded and the padding is excluded. The top-5 predictions are saved as .npy.
 import sys,json,time,ctypes,numpy as np,tensorrt as trt,timm,torch
 from torchvision.datasets import ImageFolder
 torch.multiprocessing.set_sharing_strategy('file_system')

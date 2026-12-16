@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-# ksum.py <nsys sqlite> <iterations> <out.json> — sum GPU kernel time by kernel name from an nsys export.
-#   (original development notes below, in Korean)
-# ksum.py <nsys.sqlite> <N 반복> <out.json> — 11/24: nsys 의 MEASURE NVTX 구간 안 커널을 이름별로 합쳐 추론 1회당 개수 · µs 로. (cfd.sh 용)
+# ksum.py <nsys sqlite> <iterations> <out.json> — sum the GPU kernels inside the MEASURE NVTX range by kernel name: count and microseconds per inference.
 import sqlite3,sys,json,collections as C
 db,N,out=sys.argv[1],int(sys.argv[2]),sys.argv[3]; c=sqlite3.connect(db)
 r=c.execute("select start,end from NVTX_EVENTS where text='MEASURE'").fetchone()

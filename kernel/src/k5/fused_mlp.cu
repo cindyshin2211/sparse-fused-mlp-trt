@@ -1,54 +1,59 @@
-// fused_mlp.cu — channel MLP(fc1 + GELU + fc2) 를 커널 2개로 융합. 모든 모델이 이 소스 하나를 쓴다.
-//   ── k5 (11/22): 모든 모델 · 정밀도 · 칩의 단일 소스. grid-1121/src/k4 (= uni-a6000-1120 k4 + SHARED_BUF + ACC16 변환) 에
-//      (1) 5090 누산기 스필 수정 (s 루프 3곳 펼침, -DACC16 또는 -DEPI_UNROLL 일 때만 → 다른 칩 SASS 불변),
-//      (2) GeGLU fc1 에필로그 (swiglu-1112 의 Act · swiglu_store 그대로, -DFC1_GEGLU / -DFC1_SWIGLU),
-//      (3) INT8 GeGLU (-DMLP_INT8 -DI8_GLU, 같은 행 배치) · INT8 RMSNorm (-DI8_RMS) · LN eps 파일 (플러그인) 을 더했다.
-//      플래그 표: docs/최신/커널/2026-11-22_커널소스_단일화_k5.md
-//   ── 11/24 (dnt-1124 작업 사본, 공유 k5-1122 에는 아직 안 합침). 모두 플래그로만 켜지고, 끄면 측정판과 SASS 가 같다.
-//      INT8 fc2 (docs/최신/INT8/2026-11-24_INT8_sparse_fc2_ncu_병목.md):
-//        -DI8_EPI16         : fc2 epilogue 를 f16 으로 smem 에 담는다 (smem 절반)
-//        -DI8_RESPF=P       : fc2 잔차 로드를 P 개씩 먼저 낸다 (out == res 제자리라 직렬로 나가던 것). I8_EPI16 필요
-//        -DI8_ERF           : INT8 fc1 GELU 를 erf (A&S 근사) 로 (11/26, 기본은 tanh). erf 모델 (TANH=0 export) 과 함께
-//        -DI8_FC2_DIRECT    : smem 없는 fc2 epilogue. W2 행을 64행 묶음 안에서 재배치 (l = s·8+g ↔ 원래 g·8+s), 스레드당 연속 8채널 → 16B 직접 쓰기. warp M=64 (11/26: warp M 32 도, 32행 묶음 · 4채널 · 8B)
-//        -DI8_TK2=64        : dense fc2 대조판 K 타일 (FC2_DENSE2 와 함께, TRT dense 와 같은 메인 루프)
-//        -DDN_EPI_FIX       : epilogue s 루프를 템플릿으로 펼침 (dense 128x128 의 로컬 메모리 512 B 제거)
-//        측정 최선: sparse = I8_EPI16 + I8_RESPF=4 + I8_FC2_DIRECT, fc2 256x128 s2 (so/i8_fd). dense 대조 = FC2_DENSE2 + I8_TK2=64 + I8_EPI16 + I8_FC2_DIRECT + DN_EPI_FIX, 128x128 s3 (so/i8dd_fd)
-//      FP16 (docs/최신/비전FP16/커널/2026-11-24_FP16_fc1_sparse몫_TRT_dense대비.md):
-//        -DFC1_DTK=32       : dense fc1 대조판 K 타일 32 (TRT dense 처럼 256 스레드 · SM 당 8 warp). FC1_DENSE2 와 함께. fc1 256x128 이면 -DFC2_EPI_SMEM_MAX=65536 도 필요 (so ..._dnk32e)
-//        -DFC2_REGDIRECT    : smem 없는 fc2 epilogue (A2 · 메타 행 재배치). E2E 효과 없음 (±0.1%), 기록용
-//   -DSHARED_BUF (11/21 grid): H · Hin 중간 버퍼를 블록끼리 공유 (큰 batch 메모리).
-//   11/21 grid: ACC16 (5090) 에서 누산기 조각을 float 버퍼로 옮기는 세 곳에 float(EAcc(.)) 변환을 넣었다 (FP32 누적은 그대로).
-//   모델 차이는 빌드 매크로뿐이다 (build_paper.sh 의 표). 커널에 모델 크기는 들어가지 않는다 — 크기는 실행 시 인자다.
-//   모델 매크로: MLP_CLASS, MLP_DATA(data/allblk 접두), N_PAD_MAX, MLP_M1 · K1 · M2 · K2 (플러그인 기본값)
-//     -DFC2_DIRECT      : fc2 직접 에필로그 (FC2_SPLITK 필요)
-//     -DHLD_ALIGN=64    : H 행 간격을 64원소(128B) 배수로
-//     -DNO_EVT          : EVT 없이 Mma 직접 사용, 타일 N=32 가능 (실험, H_TOKEN · FC2_SPLITK 필요)
-//     -DH_TOKEN         : fc1 도 직접 에필로그, H 를 token-major 로 (FC2_DIRECT · SCOUT_NOCOPY 필요)
-//     -DFC2_SPLITK      : fc2 split-K 경로를 넣는다 (TRANSPOSED_EPI 필요)
-//     -DALLOC_UNUSED    : 안 쓰는 xpad · Y 도 할당 (ViT-L · Mixer-L · Mixer-B 의 기존 동작)
-//     -DLEGACY_BLOCK0   : block<0 이면 block0 전용 파일을 읽는다 (없으면 block 필수)
-//     -DFC1_DENSE2      : (2^3 요인) fc1 메인루프만 dense. 같은 직접 에필로그 · Swz1 · 타일. 가중치는 2:4 압축본을 풀어 쓴다 (NO_EVT · H_TOKEN 필요)
-//     -DFC1_UNFUSED     : (2^3 요인) fc1 에필로그는 bias 만, GeluAS 를 별도 커널로 H 에 제자리 적용 (NO_EVT · H_TOKEN 필요)
-//     -DFC1_ONLY · -DACC16 · -DALIGNO=n · -DFC1_B_ROWMAJOR · -DPOISON · -DDN1_* · -DDW1_* · -DDST1 : 실험용
+// fused_mlp.cu - transformer MLP block (fc1 + activation + fc2) on 2:4 sparse tensor cores, two GEMM kernels per block.
+//   One source for every model, precision and GPU. Model sizes are run-time arguments; models differ only in build macros.
 //
-//   fc1: W1[M1,K1](2:4 sparse) × Xᵀ[K1,Np] → H[M1,Np]  + bias + GELU   ← EVT 에필로그
-//   fc2: W2[M2,K2](2:4 sparse) × H [K2,Np] → out[Np,M2] + bias         ← 전치 에필로그
+//   fc1: W1[M1,K1] (2:4 sparse) x X^T[K1,Np] -> H            + bias + GELU   (fused epilogue)
+//   fc2: W2[M2,K2] (2:4 sparse) x H  [K2,Np] -> out[Np,M2]   + bias (+ residual), stored token-major
+//   No separate GELU, transpose or input-copy kernel runs.
 //
-//   ★ 최종 빌드는 SCOUT=1 SWIZZLE=1 (build_scout.sh) 이며, 그때 도는 커널은 위 둘뿐이다.
-//     GELU·transpose·입력복사 커널이 따로 없다 (nsys 로 확인 가능).
+//   Model macros: MLP_CLASS, MLP_DATA (weight file prefix under data/allblk), N_PAD_MAX (upper bound on batch x tokens),
+//                 MLP_M1, MLP_K1, MLP_M2, MLP_K2 (plugin defaults).
+//   Tiles: TB1_M/N/K, WP1_M/N/K, ST1 (fc1 threadblock tile, warp tile, pipeline stages), TB2_*, WP2_*, ST2 (fc2),
+//          SWZ1, SWZ2 (threadblock swizzle group). Defaults are defined below.
 //
-//   빌드 매크로
-//     -DTRANSPOSED_EPI : fc2 에필로그가 smem 경유로 곧바로 token-major 저장 → transpose 커널 제거
-//     -DSCOUT_NOCOPY   : run() 안의 매 호출 D2D 입력 복사 제거, 입력 포인터를 fc1 의 B 로 직결
-//                        ★ 반드시 Pad 그래프(02p_surgery_pad.py)와 짝으로 쓸 것 —
-//                          CUTLASS sparse 가 n()%8==0 을 강제해 Np=ceil8(197)=200 으로 도는데,
-//                          그래프가 200행으로 안 늘려주면 텐서 밖 3행을 읽는다.
-//     -DSWIZZLE        : 전치 store 의 smem 을 행 패딩 대신 XOR 치환으로 접근(뱅크충돌 제거)
-//     -DFC1_DENSE      : fc1 만 dense (2:4 이득 통제 실험용). SCOUT 과 병용 불가.
-//     -DTB1_* / TB2_* / WP1_* / WP2_* / SWZ1 / SWZ2 : 타일·스테이지·swizzle (기본값은 아래 정의)
+//   Build macros (FP16)
+//     -DTRANSPOSED_EPI  : fc2 epilogue stores token-major through shared memory (no transpose kernel)
+//     -DSCOUT_NOCOPY    : fc1 reads the input tensor directly as operand B (no per-call input copy)
+//     -DNOPAD_N         : GEMM problem size N is the real row count; tile predication guards the last tile (no Pad node)
+//     -DSWIZZLE         : XOR-swizzled shared-memory layout for the transposed store (no bank conflicts, no row padding)
+//     -DFC2_SPLITK      : adds the fc2 split-K path (needs TRANSPOSED_EPI)
+//     -DFC2_DIRECT      : direct fc2 epilogue (needs FC2_SPLITK)
+//     -DH_TOKEN         : direct fc1 epilogue, H stored token-major (needs FC2_DIRECT, SCOUT_NOCOPY)
+//     -DNO_EVT          : uses the Mma main loop directly without epilogue visitor trees; allows tile N = 32 (needs H_TOKEN, FC2_SPLITK)
+//     -DFC1_GELU_AS     : erf GELU with the Abramowitz-Stegun 7.1.25 approximation; -DFC1_GELU_TANH3: tanh-approximation GELU
+//     -DFC1_DENSE2      : fc1 main loop dense, same tile, swizzle and direct epilogue; weights are the unpacked 2:4 values (needs NO_EVT, H_TOKEN)
+//     -DFC1_UNFUSED     : fc1 epilogue adds bias only, GELU runs as a separate in-place kernel on H (needs NO_EVT, H_TOKEN)
+//     -DFC1_DTK=32      : K tile of the dense fc1 variant (with FC1_DENSE2)
+//     -DFC1_GEGLU / -DFC1_SWIGLU : gated-MLP fc1 epilogue (GELU_tanh(gate) x up / SiLU(gate) x up), needs H_TOKEN
+//     -DMLP_RESLN       : residual add + LayerNorm kernel before the MLP, residual added in the fc2 epilogue
+//     -DMLP_LN1         : also computes the next block's LayerNorm; -DLN_WARP: one warp per row LayerNorm kernel
+//     -DRES_PREFETCH    : reads the residual before the epilogue barrier
+//     -DSHARED_BUF      : intermediate buffers H and Hin are shared by all blocks (memory at large batch)
+//     -DMLOOP_OPT       : modified sparse main loop (mma_sparse_multistage_opt.h); MLOOP_CLD, MLOOP_CLD1, MLOOP_BNOPRED are its options
+//     -DFC2_EPI_SMEM_MAX=bytes : the fc2 direct epilogue uses two rounds when the f32 tile exceeds this size
+//     -DHLD_ALIGN=64    : row pitch of H is a multiple of 64 elements (128 B)
+//     -DALLOC_UNUSED    : also allocates the unused xpad and Y buffers
+//     -DLEGACY_BLOCK0   : block < 0 reads the block-0 weight files (otherwise the block attribute is required)
+//     -DACC16           : fp16 accumulators (RTX 5090 builds); unrolls the accumulator-to-smem loops (also forced by -DEPI_UNROLL)
+//     -DFC1_DENSE       : fc1 dense through the CUTLASS device GEMM (cannot be combined with SCOUT_NOCOPY)
+//     -DFC2_REGDIRECT, -DFC1_ONLY, -DALIGNO=n, -DFC1_B_ROWMAJOR, -DPOISON, -DDN1_*, -DDW1_*, -DDST1, -DSPLITK_RES,
+//     -DFC2_DIRECT_NOSWZ, -DFC2_EPI_R2FIX, -DSWZ1_H : experimental
 //
-//   ⚠ EVT 제약: OutputTileThreadLayout 의 AccessWidth = min(TileN/AlignO,16) 이 16 이 아니면
-//     **조용히 틀린 값**을 낸다. fp16 출력이라 AlignO=8 → TileN=128 ✅ / TileN=64 ❌.
+//   Build macros (INT8, -DMLP_INT8; see the INT8 section at the end of the file)
+//     -DFC1_DIRECT      : fc1 stores from registers without shared memory (W1 rows permuted)
+//     -DI8_FC1_SMEM0    : minimal fc1 shared storage when FC1_DIRECT is on
+//     -DI8_EPI16        : fc2 epilogue keeps f16(acc*s) in shared memory (half the size)
+//     -DI8_RESPF=P      : fc2 loads P residual vectors ahead of the stores (needs I8_EPI16)
+//     -DI8_FC2_DIRECT   : fc2 stores from registers without shared memory (W2 rows permuted; warp M 64 or 32)
+//     -DI8_ERF          : erf GELU (A&S approximation) in fc1; default is tanh GELU
+//     -DI8_F2IP         : float-to-int8 conversion emitted as packed F2IP
+//     -DI8_GLU, -DI8_RMS: gated MLP (GeGLU) and RMSNorm (Gemma)
+//     -DI8_LNW          : one warp per row LayerNorm + quantize kernel
+//     -DI8_PROJ, -DI8_RADD, -DI8_FC2ONLY : attention projection, residual add and fc2-only variants
+//     -DFC2_DENSE2, -DI8_TK2=64, -DDN_EPI_FIX : dense fc2 control variant, its K tile, and forced epilogue unrolling
+//     -DI8_TEST         : standalone test main
+//
+//   Epilogue visitor tree constraint: the bias map and the output map must have the same kAccessWidth
+//   (see pick_align_c below); a mismatch produces wrong values without any error.
 #include "fused_mlp.h"
 #include <cstdio>
 #include <cstdlib>
@@ -71,7 +76,7 @@
 #include "cutlass/util/device_memory.h"
 #ifdef FC2_SPLITK
 #include "mma_sparse_multistage_opt.h"
-#include "sparse_gemm_with_visitor_splitk.h"   // fc2 split-K: 메타 offset 수정판 커널
+#include "sparse_gemm_with_visitor_splitk.h"   // fc2 split-K kernel (sparse metadata offset per K slice)
 #include "dense_gemm_with_visitor.h"
 #endif
 using namespace cute;
@@ -84,23 +89,23 @@ using EAcc=float;
 using EComp=float; using EOut=half_t;
 using LA=cutlass::layout::RowMajor; using LC=cutlass::layout::RowMajor;
 using OP=cutlass::gemm::GemmShape<16,8,32>;
-// threadblock swizzle 을 fc1/fc2 **따로** 둔다 (deitS/mixerL 에서 이식).
-//   CTA→타일 매핑 순서를 바꿔 L2 지역성/웨이브 균형을 조절한다. 두 GEMM 이 정반대로 움직인다:
-//   fc1 은 M타일이 많아(4096/128=32) 그룹을 키우면 같은 B 패널을 쓰는 CTA 가 뭉쳐 L2 재사용이 늘고,
-//   fc2 는 M타일이 8개뿐이라(1024/128) 그룹을 키우면 웨이브 균형만 깨진다.
-//   → 하나로 묶으면 안 된다.  기본값 SWZ1=8 / SWZ2=1.
+// Separate threadblock swizzles for fc1 and fc2.
+//   The CTA-to-tile order controls L2 locality and wave balance, and the two GEMMs behave in opposite ways:
+//   fc1 has many M tiles (4096/128 = 32), so a larger group clusters the CTAs that share a B panel and improves L2 reuse;
+//   fc2 has only 8 M tiles (1024/128), so a larger group only breaks the wave balance.
+//   Defaults: SWZ1=8, SWZ2=1.
 #ifndef N_PAD_MAX
-#define N_PAD_MAX 512   // 행 상한 = batch x 토큰. batch 측정(다음 작업 E)은 크게 빌드한다
+#define N_PAD_MAX 512   // upper bound on rows = batch x tokens
 #endif
 #ifndef SWZ1
-#define SWZ1 8      // ★ fc1 은 M타일 32개라 그룹을 키우면 같은 B 패널을 쓰는 CTA 가 뭉쳐 L2 재사용이 는다
+#define SWZ1 8      // fc1 has many M tiles: a larger group clusters the CTAs that share a B panel (better L2 reuse)
 #endif
 #ifndef SWZ2
 #define SWZ2 1
 #endif
 #ifdef SWZ1_H
-// (2^3 W 요인 3수준, 11/13) TRT 와 같은 순서: blockIdx.x = 토큰 (n) 타일, blockIdx.y = 가중치 (m) 타일, 묶음 없음.
-//   CUTLASS GemmHorizontalThreadblockSwizzle 과 같은 배치를 우리 커널의 get_tile_offset(int) 인터페이스로 맞춘 어댑터.
+// TensorRT-style order: blockIdx.x = token (n) tile, blockIdx.y = weight (m) tile, no grouping.
+//   Adapter that gives the CUTLASS GemmHorizontalThreadblockSwizzle placement through the get_tile_offset(int) interface used here.
 struct SwzH : cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<1> {
   CUTLASS_HOST_DEVICE int get_log_tile(cutlass::gemm::GemmCoord) const { return 0; }
   CUTLASS_HOST_DEVICE dim3 get_grid_shape(cutlass::gemm::GemmCoord t) const { return dim3(t.n(), t.m(), t.k()); }
@@ -139,35 +144,33 @@ constexpr int AlignC=128/cutlass::sizeof_bits<EComp>::value;
 #endif
 constexpr int AlignO=ALIGNO;
 
-// ★ bias(VisitorColBroadcast) 의 thread map 과 출력(VisitorAuxStore) 의 thread map 은
-//   **kAccessWidth 가 같아야 한다.** 다르면 EVT 가 조용히 틀린 값을 낸다.
-//   (bench/probe_evt_tilen.cu: 맵이 16/16 또는 8/8 이면 max_err=0, 16/8 또는 8/16 이면 36.
-//    TileN 자체와는 무관 — TileN=128 도 맵을 어긋나게 하면 똑같이 깨진다.)
+// The thread map of the bias (VisitorColBroadcast) and the thread map of the output (VisitorAuxStore)
+//   must have the same kAccessWidth. If they differ, the visitor tree silently produces wrong values,
+//   independent of TileN itself (maps 16/16 or 8/8 are exact, 16/8 or 8/16 are wrong).
 //
 //   kAccessWidth = min( TileN/Align , min(32, 256/(Align*sizeof(E))) )
-//     출력맵: E=half,  Align=AlignO=8   → TileN=64 면 8,  128/256 이면 16
-//     bias맵: E=float, Align=AlignC     → AlignC 로 맞춰 준다
-//   AlignC 를 고정 4 로 두면 TileN=64 에서 bias 맵만 16 이 되어 어긋난다 → 그래서 예전엔
-//   TileN=64 를 "못 쓰는 config" 로 분류했었다. 실제로는 여기서 맞춰 주면 쓸 수 있다.
+//     output map: E=half,  Align=AlignO=8   -> 8 for TileN=64, 16 for 128/256
+//     bias map  : E=float, Align=AlignC     -> AlignC is chosen to match
+//   With AlignC fixed at 4, only the bias map becomes 16 at TileN=64 and the two maps disagree.
 CUTLASS_HOST_DEVICE constexpr int pick_align_c(int TileN){
-  int wo = TileN/AlignO; if(wo>16) wo=16;                 // 출력맵 width
+  int wo = TileN/AlignO; if(wo>16) wo=16;                 // output map width
   const int cand[4]={4,8,2,16};
   for(int i=0;i<4;i++){
     int A=cand[i];
     int t=256/(A*(int)(cutlass::sizeof_bits<EComp>::value/8)); if(t>32) t=32;
-    int w=TileN/A; if(w>t) w=t;                            // bias맵 width
+    int w=TileN/A; if(w>t) w=t;                            // bias map width
     if(w==wo) return A;
   }
   return AlignC;
 }
 
-// ── sparse GEMM EVT 빌더: bias(col-broadcast) [+GELU] → store [M,N] rowmajor ──
+// -- sparse GEMM visitor-tree builder: bias (column broadcast) [+ GELU] -> store [M,N] row-major --
 #ifdef FC1_GELU_TANH3
 #include "gelu_fast.h"
-#define FC1_GELU_OP GeluT3      // tanh.approx GELU (실험용). 기본은 erff
+#define FC1_GELU_OP GeluT3      // tanh-approximation GELU (experimental); default is erff
 #elif defined(FC1_GELU_AS)
 #include "gelu_fast.h"
-#define FC1_GELU_OP GeluAS      // TRT 융합 커널과 같은 erf 식 (A&S 7.1.25)
+#define FC1_GELU_OP GeluAS      // erf form used by the TensorRT fused kernel (A&S 7.1.25)
 #else
 #define FC1_GELU_OP cutlass::epilogue::thread::GELU
 #endif
@@ -182,10 +185,10 @@ struct SpB {
   using EVTGelu=cutlass::epilogue::threadblock::Sm80EVT<GeluOp,EVTBias>;
   using AfterBias=typename cutlass::platform::conditional<GELU,EVTGelu,EVTBias>::type;
   using OutTM=cutlass::epilogue::threadblock::OutputTileThreadLayout<TB,WP,EOut,AlignO,EvtStages>;
-  // ★ 안전장치: bias 맵과 출력 맵의 kAccessWidth 가 다르면 EVT 가 **조용히 틀린 값**을 낸다.
-  //   pick_align_c() 가 대부분 맞춰주지만 못 맞추는 조합이 있다 —
-  //   TileN=64 이면서 TB_M/WP_M=4 이면 RowArrangement 가 다른 분기를 타서 어떤 AlignC 로도 불가능하다.
-  //   그런 config 는 조용히 틀리는 대신 **빌드가 실패**해야 한다.
+  // Guard: if the bias map and the output map have different kAccessWidth the visitor tree silently produces wrong values.
+  //   pick_align_c() matches them in most cases, but not all:
+  //   with TileN=64 and TB_M/WP_M=4, RowArrangement takes a different branch and no AlignC works.
+  //   Such a configuration must fail to build.
   static_assert((int)BiasTM::Base::Detail::kAccessWidth == (int)OutTM::Base::Detail::kAccessWidth,
                 "EVT thread map mismatch: bias(kAccessWidth) != output(kAccessWidth) -> silently wrong results. "
                 "Change TileN / WarpShape (see FINDINGS 2.3).");
@@ -199,25 +202,16 @@ struct SpB {
     else               return typename EVTOut::Arguments{ { {}, b, {} }, o };
   }
 };
-// ── 타일 config (2026-08-07 재튜닝). 빌드 시 -DTB1_N=256 처럼 덮어쓸 수 있다. ──
-//   ★ TB1_N 과 SWZ1 은 **함께** 정해야 한다. 실측(블록당 µs, nsys 3회):
-//
-//        TB1_N   SWZ1 |   fc1     fc2     합
-//          256      1 |  80.14   70.96  151.10   (구 기본값)
-//          256      8 |  79.51   71.06  150.57
-//          128      1 |  96.23   67.50  163.73   ← N타일이 2개인데 swizzle 이 없어 20% 악화
-//          128      8 |  79.83   68.73  148.56   ★ 현재 기본값
-//
-//     TB1_N=128 이면 grid 가 32×2 = 64 CTA 로 늘지만, 같은 A(가중치) 패널을 쓰는 CTA 들이
-//     흩어져 L2 재사용이 깨진다. SWZ1=8 이 그 CTA 들을 다시 묶어준다.
-//   ★ 이득은 fc1 이 아니라 **fc2** 에서 나온다(70.96 → 68.73). fc1 타일이 바뀌면서 중간 텐서 H 의
-//     쓰기 순서가 달라져 fc2 의 H 읽기가 L2 에 더 잘 맞는다. **두 GEMM 은 독립이 아니다.**
-//   ★ fc2 는 TB2_N=128 → grid 8×2 = 16 CTA 로 SM 수(16)와 정확히 맞는다. 건드릴 때 주의.
+// -- tile configuration. Override at build time, e.g. -DTB1_N=256. --
+//   TB1_N and SWZ1 must be chosen together. With TB1_N=128 the grid has more CTAs, and the CTAs that share an
+//   A (weight) panel are spread out, which breaks L2 reuse; SWZ1=8 groups them again.
+//   The two GEMMs are not independent: the fc1 tile changes the write order of the intermediate tensor H,
+//   which changes how well the fc2 reads of H fit in L2.
 #ifndef TB1_M
 #define TB1_M 128
 #endif
 #ifndef TB1_N
-#define TB1_N 128   // ★ SWZ1=8 과 짝. SWZ1=1 인 채로 128 로 줄이면 fc1 이 96µs 로 20% 악화된다.
+#define TB1_N 128   // paired with SWZ1=8
 #endif
 #ifndef WP1_M
 #define WP1_M 64
@@ -247,16 +241,15 @@ using LB1=cutlass::layout::ColumnMajor;
 #endif
 using GB1=SpB<TBS1,WPS1,true, LB1,ST1,Swz1>;
 #ifdef H_TOKEN
-using LB2=cutlass::layout::ColumnMajor;     // H[Np,K]: fc2 B 는 M88
+using LB2=cutlass::layout::ColumnMajor;     // H[Np,K]: fc2 operand B is M88
 #else
-using LB2=cutlass::layout::RowMajor;        // H[K,Np]: fc2 B 는 MT88
+using LB2=cutlass::layout::RowMajor;        // H[K,Np]: fc2 operand B is MT88
 #endif
 using GB2=SpB<TBS2,WPS2,false,LB2,ST2,Swz2>;
 
 // ══════════════════════════════════════════════════════════════════════════
-// TRANSPOSED_EPI: fc2 에필로그에서 smem 을 경유해 곧바로 token-major 로 저장
-//   → 중간 Y[M2,N] 의 global 왕복 + 별도 transpose 커널 제거.
-//   격리 벤치(bench_tepi.cu)에서 기존 경로와 **비트 단위 동일** 출력 확인됨.
+// TRANSPOSED_EPI: the fc2 epilogue stores token-major through shared memory,
+//   so there is no global round trip of an intermediate Y[M2,N] and no transpose kernel.
 // ══════════════════════════════════════════════════════════════════════════
 template<class ThreadMap, class Element, cutlass::FloatRoundStyle RoundStyle,
          class StrideMNL, int TileM, int TileN, int PADT=8>
@@ -275,19 +268,19 @@ struct VisitorAuxStoreT {
   static int constexpr VecLength = sizeof(VecType)/sizeof(Element);
 
 #ifdef SWIZZLE
-  // ── XOR swizzle (deitS/mixerL 에서 이식) — 행 패딩 없이 뱅크충돌 회피 ──
-  //   [문제] 전치 read 에서 연속 thread(=연속 mv)가 mv*V*SROW 만큼 벌어진 주소를 친다.
-  //          SROW%8==0 이라 32뱅크의 배수가 되어 TileN=128 이면 32-way 충돌.
-  //   [해법] 행 내부 "벡터 슬롯"을 (m/V) 로 XOR 치환. 벡터 단위 이동이라 16B 정렬을 보존하면서
-  //          뱅크를 분산시킨다. 패딩이 사라져 smem 도 TileM*TileN 으로 준다.
-  static int constexpr NV = TileN / VecLength;   // 행당 벡터 슬롯 수 (2의 거듭제곱이어야 함)
+  // -- XOR swizzle: avoids bank conflicts without row padding --
+  //   Problem: in the transposed read, consecutive threads (consecutive mv) hit addresses mv*V*SROW apart.
+  //            SROW%8==0 makes this a multiple of 32 banks: a 32-way conflict at TileN=128.
+  //   Fix: XOR the vector slot inside a row with (m/V). Moving whole vectors keeps 16 B alignment and
+  //        spreads the banks. Without padding, shared memory is TileM*TileN.
+  static int constexpr NV = TileN / VecLength;   // vector slots per row (must be a power of two)
   static_assert((NV & (NV-1))==0, "NV(=TileN/VecLength) must be power of two for XOR swizzle");
   CUTLASS_HOST_DEVICE static int smem_off(int m, int n){
     int vc = n / VecLength;
     int sc = vc ^ ((m / VecLength) % NV);
     return m * TileN + sc * VecLength + (n % VecLength);
   }
-  struct SharedStorage { cutlass::AlignedArray<Element, TileM*TileN, 16> tile; };  // 패딩 불요
+  struct SharedStorage { cutlass::AlignedArray<Element, TileM*TileN, 16> tile; };  // no padding needed
 #else
   static int constexpr PAD=PADT, SROW=TileN+PAD;
   CUTLASS_HOST_DEVICE static int smem_off(int m, int n){ return m*SROW + n; }
@@ -317,7 +310,7 @@ struct VisitorAuxStoreT {
       cute::Tensor f = cute::recast<cutlass::Array<Element,FS>>(cute::coalesce(tC_rAux));
       f(frg_idx)=ci(frg_input); return frg_input; }
 
-    // global 대신 smem 에 16B 연속 적재 (주소는 smem_off = 패딩 또는 swizzle)
+    // store 16 B vectors to shared memory instead of global (address = smem_off: padding or swizzle)
     CUTLASS_DEVICE void end_step(int step_idx){
       auto src=cute::filter(tC_rAux);
       auto crd=cute::filter(tC_cAux(cute::_,cute::_,cute::_,step_idx));
@@ -327,21 +320,21 @@ struct VisitorAuxStoreT {
         if(ml>=0&&ml<TileM&&nl>=0&&nl+VecLength<=TileN)
           *reinterpret_cast<VecType*>(&smem_tile[VisitorAuxStoreT::smem_off(ml,nl)])=src(i); } }
 
-    // smem 을 전치 방향으로 읽어 out[n*M+m] 에 16B store
-    //   SWIZZLE: 연속 thread(=연속 mv)가 같은 n 의 연속 m → global write coalesced + smem 뱅크 분산
-    //   기본  : 연속 thread 가 서로 다른 n → global write uncoalesced (하지만 smem 은 연속)
+    // read shared memory in the transposed direction and store 16 B to out[n*M+m]
+    //   SWIZZLE: consecutive threads (consecutive mv) = consecutive m of the same n -> coalesced global writes, banks spread
+    //   default: consecutive threads = different n -> uncoalesced global writes (shared memory is contiguous)
     CUTLASS_DEVICE void end_epilogue(){
       __syncthreads();
       const int M=params_ptr->total_M, Nreal=params_ptr->total_N;
       Element* __restrict__ out=params_ptr->ptr_aux;
       const int nth=blockDim.x*blockDim.y*blockDim.z;
-      constexpr int MV=TileM/VecLength;         // 컬럼당 m-벡터 수
+      constexpr int MV=TileM/VecLength;         // m vectors per column
       const int units=TileN*MV;
       for(int idx=thread_idx; idx<units; idx+=nth){
 #ifdef SWIZZLE
-        int nl=idx/MV, mv=idx%MV;               // ★ 연속 thread → 같은 n 의 연속 m (coalesced)
+        int nl=idx/MV, mv=idx%MV;               // consecutive threads -> consecutive m of the same n (coalesced)
 #else
-        int nl=idx%TileN, mv=idx/TileN;         // 연속 thread → 다른 n (uncoalesced)
+        int nl=idx%TileN, mv=idx/TileN;         // consecutive threads -> different n (uncoalesced)
 #endif
         int ml=mv*VecLength;
         int ng=tb_n0+nl, mg=tb_m0+ml;
@@ -365,7 +358,7 @@ struct VisitorAuxStoreT {
         cute::move(r),cute::move(c),ps,params_ptr,smem_tile,tb.m()*TileM,tb.n()*TileN,thread_idx); }
 };
 
-// fc2 전용 빌더 (bias 만, 전치 store)
+// fc2 builder (bias only, transposed store)
 template<class TB,class WP,class LB,int NStage,class SWZT=Swz2,bool GELU=false>
 struct SpBT {
   using Accum=cutlass::epilogue::threadblock::VisitorAccFetch;
@@ -377,10 +370,10 @@ struct SpBT {
   using EVTGelu=cutlass::epilogue::threadblock::Sm80EVT<GeluOp,EVTBias>;
   using AfterBias=typename cutlass::platform::conditional<GELU,EVTGelu,EVTBias>::type;
   using OutTM=cutlass::epilogue::threadblock::OutputTileThreadLayout<TB,WP,EOut,AlignO,EvtStages>;
-  // ★ 안전장치: bias 맵과 출력 맵의 kAccessWidth 가 다르면 EVT 가 **조용히 틀린 값**을 낸다.
-  //   pick_align_c() 가 대부분 맞춰주지만 못 맞추는 조합이 있다 —
-  //   TileN=64 이면서 TB_M/WP_M=4 이면 RowArrangement 가 다른 분기를 타서 어떤 AlignC 로도 불가능하다.
-  //   그런 config 는 조용히 틀리는 대신 **빌드가 실패**해야 한다.
+  // Guard: if the bias map and the output map have different kAccessWidth the visitor tree silently produces wrong values.
+  //   pick_align_c() matches them in most cases, but not all:
+  //   with TileN=64 and TB_M/WP_M=4, RowArrangement takes a different branch and no AlignC works.
+  //   Such a configuration must fail to build.
   static_assert((int)BiasTM::Base::Detail::kAccessWidth == (int)OutTM::Base::Detail::kAccessWidth,
                 "EVT thread map mismatch: bias(kAccessWidth) != output(kAccessWidth) -> silently wrong results. "
                 "Change TileN / WarpShape (see FINDINGS 2.3).");
@@ -397,12 +390,12 @@ struct SpBT {
 using GB2T=SpBT<TBS2,WPS2,LB2,ST2,Swz2,false>;
 using GB1T=SpBT<TBS1,WPS1,cutlass::layout::ColumnMajor,ST1,Swz1,true>;
 #ifdef FC1_ONLY
-using GB1X=GB1T;     // fc1 이 최종 출력 → 전치 에필로그
+using GB1X=GB1T;     // fc1 is the final output -> transposed epilogue
 #else
 using GB1X=GB1;
 #endif
 
-// fc2 에 실제로 쓸 빌더
+// builder actually used for fc2
 #ifdef TRANSPOSED_EPI
 using GB2X=GB2T;
 #else
@@ -410,10 +403,10 @@ using GB2X=GB2;
 #endif
 
 #ifdef FC2_SPLITK
-// ── fc2 split-K (kernels/fused_mlp_vitL.cu, PR #2 에서 이식) ──
-//   작은 N 에서 fc2 CTA 가 SM 보다 적으면 K 를 s 조각 내 GPU 를 채운다. 각 조각은 bias 없이 fp32 부분합
-//   P[z][M2][Hld] 를 쓰고, fc2_splitk_reduce 가 Σ_z P + bias → fp16 → 전치해 out[N,M2] 에 쓴다.
-//   메타(E) · packed(A) 는 같은 타일이라 GB2X 것을 공용한다. S=1 이면 기존 경로 그대로다.
+// -- fc2 split-K --
+//   When fc2 has fewer CTAs than SMs (small N), K is cut into s slices to fill the GPU. Each slice writes an fp32 partial sum
+//   P[z][M2][Hld] without bias, and fc2_splitk_reduce writes sum_z P + bias -> fp16, transposed, to out[N,M2].
+//   Metadata (E) and packed weights (A) use the same tiles, so they are shared with GB2X. S=1 is the plain path.
 template<class TB,class WP,int NStage,class SWZT=Swz2>
 struct SpBK {
   using Accum=cutlass::epilogue::threadblock::VisitorAccFetch;
@@ -427,7 +420,7 @@ struct SpBK {
       typename Gemm::GemmKernel::Mma, typename Gemm::GemmKernel::Epilogue, SWZT>;
 };
 using GB2K=SpBK<TBS2,WPS2,ST2>;
-// Σ_z P[z][m][n] + bias[m] → fp16 → out[n][m]. 블록 = 32(m) x 64(n) 타일, 256 thread.
+// sum_z P[z][m][n] + bias[m] -> fp16 -> out[n][m]. Block = 32 (m) x 64 (n) tile, 256 threads.
 template<int S>
 __global__ void fc2_splitk_reduce(const float* __restrict__ P, int M2, int Np, int N,
                                   const float* __restrict__ bias, half_t* __restrict__ out){
@@ -468,7 +461,7 @@ template<int S> static void launch_reduce(const float* P,int M2,int Np,int N,con
   dim3 g((Np+63)/64,(M2+31)/32); fc2_splitk_reduce<S><<<g,256,0,st>>>(P,M2,Np,N,b,out);
 }
 #ifdef SPLITK_RES
-// 11/22: residual 을 더하는 합산 (MLP_RESLN + split-K). fc2_splitk_reduce 와 같고 쓰기 직전 res 만 더한다.
+// Reduction that also adds the residual (MLP_RESLN + split-K). Same as fc2_splitk_reduce, with res added just before the store.
 template<int S>
 __global__ void fc2_splitk_reduce_res(const float* __restrict__ P, int M2, int Np, int N,
                                   const float* __restrict__ bias, const half_t* res, half_t* out){
@@ -499,7 +492,7 @@ __global__ void fc2_splitk_reduce_res(const float* __restrict__ P, int M2, int N
     const int n=n0+nl, m=m0+mp;
     if(n<N && m+1<M2+1){
       const size_t o=(size_t)n*M2+m;
-      // 에필로그와 같은 순서: (Σ+bias) + float(res) → fp16. res 와 out 은 같은 버퍼일 수 있다 (같은 스레드가 읽고 씀).
+      // same order as the epilogue: (sum+bias) + float(res) -> fp16. res and out may be the same buffer (the same thread reads and writes).
       half_t h0=half_t(t[mp][nl]+float(res[o])), h1=half_t(t[mp+1][nl]+float(res[o+1]));
       __half2 hv=__halves2half2(reinterpret_cast<__half&>(h0), reinterpret_cast<__half&>(h1));
       *reinterpret_cast<__half2*>(out+o)=hv;
@@ -510,8 +503,8 @@ template<int S> static void launch_reduce_res(const float* P,int M2,int Np,int N
   dim3 g((Np+63)/64,(M2+31)/32); fc2_splitk_reduce_res<S><<<g,256,0,st>>>(P,M2,Np,N,b,r,out);
 }
 #endif
-// 조각 수 선택. FUSED_FC2_SPLITK 미설정 = 자동: S∈{1,2} 중 웨이브 비율 ceil(T·S/SM)/S 가 20% 이상 줄 때만 S=2.
-//   =0/1 끔, =2,3,4,6,8 강제 (실험용).
+// Number of slices. FUSED_FC2_SPLITK unset = automatic: S=2 only when the wave ratio ceil(T*S/SM)/S drops by 20% or more.
+//   =0/1 off, =2,3,4,6,8 forced (experimental).
 static int envi(const char* k,int d){ const char* e=std::getenv(k); return (e&&*e)? std::atoi(e) : d; }
 static int kFc2SplitKEnv(){ static const int v=envi("FUSED_FC2_SPLITK",-1); return v; }
 static int num_sms(){ static const int v=[]{ int d=0,n=0; cudaGetDevice(&d); cudaDeviceGetAttribute(&n,cudaDevAttrMultiProcessorCount,d); return n>0?n:1; }(); return v; }
@@ -525,12 +518,12 @@ static int fc2_split_slices(int M2,int N,int tileM,int tileN){
 #endif
 
 
-// ── fc2 직접 에필로그 (-DFC2_DIRECT, 실험) ──
-//   기존: 누산기 → EVT 8 라운드(행 순서 smem 왕복, BAR 2개씩) → f16 smem → 전치 store 루프 → global.
-//   직접: 누산기를 f32 그대로 smem 에 열 순서로 한 번 쓰고, BAR 1개 뒤 스레드마다 8원소 읽기 + bias + F2FP + STG.
-//   스레드 ↔ 원소: 라운드 t, 연산 열 j, 원소 e → m = warp_m*WM + t*8 + lane/4, n = warp_n*WN + j*8 + (lane%4)*2 + e.
-// 11/22 k5: 5090 누산기 스필 수정.
-//   누산기 → smem 의 s 루프를 펼친다. ACC16 (5090) 에서만 켠다 (다른 칩은 펼치지 않은 기존 SASS 그대로). -DEPI_UNROLL 로 강제.
+// -- direct fc2 epilogue (-DFC2_DIRECT) --
+//   Visitor tree: accumulators -> 8 rounds (row-order shared-memory round trip, 2 barriers each) -> f16 smem -> transposed store loop -> global.
+//   Direct: accumulators are written once to shared memory as f32 in column order; after one barrier each thread reads 8 elements, adds bias, converts and stores.
+//   Thread to element: round t, mma column j, element e -> m = warp_m*WM + t*8 + lane/4, n = warp_n*WN + j*8 + (lane%4)*2 + e.
+// EPI_UNROLL: unrolls the accumulator-to-smem s loops (keeps fp16 accumulators in registers).
+//   Enabled with ACC16, or forced with -DEPI_UNROLL.
 template<int S,int N> struct K5U { template<class F> __device__ __forceinline__ static void run(F& f){ f(std::integral_constant<int,S>{}); K5U<S+1,N>::run(f);} };
 template<int N> struct K5U<N,N> { template<class F> __device__ __forceinline__ static void run(F&){} };
 template<int N,class F> __device__ __forceinline__ void k5_unroll(F f){ K5U<0,N>::run(f); }
@@ -539,19 +532,19 @@ template<int N,class F> __device__ __forceinline__ void k5_unroll(F f){ K5U<0,N>
 #else
 #define K5_EPI_UNROLL
 #endif
-// 11/22 k5 GeGLU 통합: 기존 FP16 fused GeGLU 커널 (swiglu-1112 kernels/paper/fused_mlp.cu) 의 활성함수 인자 · swiglu_store 를 그대로 옮겼다.
+// Activation argument of the direct epilogue:
 //   None   : +bias                       (fc2)
-//   Gelu   : +bias → GELU                (fc1, ViT 계열)
-//   SwiGlu : gate · up 짝 → SiLU(g) × u  (fc1, LLaMA 계열. -DFC1_SWIGLU)
-//   GeGlu  : gate · up 짝 → GELU_tanh(g) × u (fc1, Gemma 계열. -DFC1_GEGLU). 가중치 배치는 SwiGlu 와 같다
-//     fc1 가중치는 [2h, d] 한 행렬이다. 행을 SWIGLU_G 행 단위로 gate · up 이 번갈아 오게 섞어 둔다
-//     (gate[0:G], up[0:G], gate[G:2G], up[G:2G], …). 타일 M 이 2G 의 배수면 짝이 한 타일 안에 있다.
-//     출력 H 는 [N, h] token-major (열 수 = M/2). fc2 (down_proj) 는 그대로다. INT8 판은 파일 끝 I8Cfg::Epi (같은 행 배치).
+//   Gelu   : +bias -> GELU                          (fc1, ViT family)
+//   SwiGlu : gate/up pair -> SiLU(g) x u            (fc1, LLaMA family, -DFC1_SWIGLU)
+//   GeGlu  : gate/up pair -> GELU_tanh(g) x u       (fc1, Gemma family, -DFC1_GEGLU). Same weight layout as SwiGlu
+//     The fc1 weight is one [2h, d] matrix. Rows are interleaved so that gate and up alternate in groups of SWIGLU_G rows
+//     (gate[0:G], up[0:G], gate[G:2G], up[G:2G], ...). If tile M is a multiple of 2G, each pair lies in one tile.
+//     Output H is [N, h] token-major (M/2 columns). fc2 (down projection) is unchanged. The INT8 version is I8Cfg::Epi at the end of the file (same row layout).
 enum class Act { None, Gelu, SwiGlu, GeGlu };
 #ifndef SWIGLU_G
 #define SWIGLU_G 32
 #endif
-#ifndef MLP_K2   // GeGLU 빌드 (swiglu-1112 플래그) 는 차원 매크로 없이 플러그인 속성으로 받는다. NE 의 KK 는 MLOOP_CLD 에만 쓰인다
+#ifndef MLP_K2   // GeGLU builds take the dimensions from plugin attributes instead of macros. KK of NE is used only by MLOOP_CLD
 #define MLP_K2 0
 #endif
 #ifndef MLP_K1
@@ -566,9 +559,9 @@ struct Fc2DirectEpi {
 #ifndef FC2_EPI_SMEM_MAX
 #define FC2_EPI_SMEM_MAX (1<<30)
 #endif
-  // 11/16: f32 타일이 FC2_EPI_SMEM_MAX 를 넘으면 N 방향으로 2라운드 (warp_n 절반씩). A6000 (블록당 99 KB) 에서 256x128 을 쓰려고.
+  // If the f32 tile exceeds FC2_EPI_SMEM_MAX, use 2 rounds along N (half of warp_n each), e.g. 256x128 within a 99 KB per-block limit.
   static constexpr int R0=(TM*TN*4>FC2_EPI_SMEM_MAX)?2:1, R=(WCN%R0==0)?R0:1, TNR=TN/R;
-  static_assert((MV&(MV-1))==0 && NTH%MV==0, "한 스레드가 m 벡터 하나만 맡아야 bias 를 한 번만 읽는다");
+  static_assert((MV&(MV-1))==0 && NTH%MV==0, "each thread must own exactly one m vector so that bias is read once");
   using OutputOp=typename BaseEpi::OutputOp;
   using OutputTileIterator=typename BaseEpi::OutputTileIterator;
   struct FusionCallbacks {
@@ -578,7 +571,7 @@ struct Fc2DirectEpi {
   };
   using Params=typename FusionCallbacks::Params;
   struct SharedStorage { cutlass::AlignedArray<float,TM*TNR,16> t; };
-  // 같은 STS 의 lane 이 같은 뱅크에 몰리지 않도록 열 번호로 m 벡터 슬롯을 XOR 한다.
+  // XOR the m vector slot with the column index so that the lanes of one STS do not hit the same bank.
   CUTLASS_DEVICE static int off(int m,int n){
 #ifdef FC2_DIRECT_NOSWZ
     return n*TM+m;
@@ -594,7 +587,7 @@ struct Fc2DirectEpi {
     It it(reinterpret_cast<typename It::AccumulatorTile const&>(acc));
     typename It::Fragment f;
     const int r0=(warp%WCM)*WM+lane/4, c0=(warp/WCM)*WN+(lane%4)*2;
-    const int wr=(warp/WCM)/(WCN/R);   // 이 warp 가 smem 에 쓰는 라운드
+    const int wr=(warp/WCM)/(WCN/R);   // round in which this warp writes to shared memory
     constexpr int OPC=WN/8;
     const int M=params->M, Nreal=params->N, m0=tb.m()*TM, n0=tb.n()*TN;
     const int mv=thread_idx%MV, mg=m0+mv*V; const bool ok=mg<M;
@@ -607,11 +600,11 @@ struct Fc2DirectEpi {
 #ifndef FC2_EPI_R2FIX
 #define FC2_EPI_R2FIX 1
 #endif
-    // 11/16 (3번): R=2 에서 두 라운드가 누산기 iterator 하나를 동적 s 로 나눠 쓰면 누산기 전체가 local 메모리로 간다
-    //   (커널 시작에 STL 0 초기화 128개). R>1 이면 라운드마다 iterator 를 새로 만들고 s 루프를 펼친다. R=1 경로는 그대로.
+    // With R=2, sharing one accumulator iterator between the rounds through a dynamic s sends the whole accumulator to local memory.
+    //   For R>1 a new iterator is created per round and the s loop is unrolled. The R=1 path is unchanged.
 #ifdef FC2_REGDIRECT
-    // 11/24 -DFC2_REGDIRECT: FP16 fc2 를 smem 없이. W2 행 (packed · meta) 을 64행 묶음 안에서 재배치 (저장 행 l = s·8+g 가 원래 채널 g·8+s, INT8 FC1_DIRECT 와 같은 규칙).
-    //   스레드 (g = lane/4) 의 반복 s = 0..7 값이 채널 c0g..c0g+7 로 연속 → 토큰마다 f16 8개를 바로 저장. 계산 순서는 기존과 같다: acc + bias → + 잔차 → f16 (round to nearest).
+    // -DFC2_REGDIRECT: FP16 fc2 without shared memory. W2 rows (packed and metadata) are permuted inside groups of 64 rows (stored row l = s*8+g is original channel g*8+s, same rule as INT8 FC1_DIRECT).
+    //   Iterations s = 0..7 of a thread (g = lane/4) are consecutive channels c0g..c0g+7 -> 8 f16 values stored per token. Same arithmetic order: acc + bias -> + residual -> f16 (round to nearest).
     if constexpr(!GELU && ACT==Act::None && WM==64 && It::kIterations==8){
       float v[8][OPC*2];
       k5_unroll<8>([&](auto sc){ constexpr int s=decltype(sc)::value; It it3(reinterpret_cast<typename It::AccumulatorTile const&>(acc)); it3.load(f,s);
@@ -679,18 +672,18 @@ struct Fc2DirectEpi {
         }
       }
 #if defined(MLP_RESLN) && defined(RES_PREFETCH)
-      // 11/19: 이 라운드에서 더할 residual 을 barrier 전에 미리 읽는다 (누산기는 이미 smem 으로 갔다)
+      // read the residual for this round before the barrier (the accumulators are already in shared memory)
       VecT rvp[steps];
       if constexpr(!GELU){ if(params->res && ok){ int nl_=thread_idx/MV;
         CUTLASS_PRAGMA_UNROLL
         for(int i=0;i<steps;++i,nl_+=nstep){ const int ng_=n0+r*TNR+nl_; if(ng_<Nreal) rvp[i]=*reinterpret_cast<const VecT*>(params->res+(size_t)ng_*M+mg); } } }
 #endif
       __syncthreads();
-      if constexpr(ACT==Act::SwiGlu || ACT==Act::GeGlu){ static_assert(R==1,"GLU 는 1라운드"); swiglu_store(tb,thread_idx); return; }
+      if constexpr(ACT==Act::SwiGlu || ACT==Act::GeGlu){ static_assert(R==1,"GLU uses one round"); swiglu_store(tb,thread_idx); return; }
       if(ok){
         int nl=thread_idx/MV;
-        // 11/19 (b1 fc1 회귀): GELU (fc1) 경로까지 펼치면 SASS 1336→3848 (MUFU 16→256) 로 커져 b1 fc1 이 19.3→21.3us.
-        //   펼침은 fc2 의 rvp[i] (레지스터 배열) 때문에만 필요하므로 GELU 면 펼치지 않는다.
+        // Unrolling the GELU (fc1) path enlarges the kernel and slows fc1 at batch 1.
+        //   Unrolling is only needed for the fc2 register array rvp[i], so the GELU path is not unrolled.
         #pragma unroll (GELU ? 1 : steps)
         for(int i=0;i<steps;++i,nl+=nstep){
           const int ng=n0+r*TNR+nl;
@@ -720,20 +713,20 @@ struct Fc2DirectEpi {
       }
     }
   }
-  // SwiGLU · GeGLU (swiglu-1112 와 같은 코드): 타일의 출력 m 벡터 (TM/16 개) 마다 gate 행 lg 와 up 행 lg+G 를 smem 에서 읽어 act(g+bg) × (u+bu) 를 쓴다.
-  //   act = SiLU (SwiGlu) 또는 tanh 근사 GELU (GeGlu, PyTorch gelu(approximate="tanh") 와 같은 식).
-  //   params->M = 2h (가중치 행 수), 출력 열 수 = h. bias 는 섞인 행 순서 그대로 2h 개다 (LLaMA 는 0).
+  // SwiGLU / GeGLU: for each output m vector of the tile (TM/16 of them), read gate row lg and up row lg+G from shared memory and write act(g+bg) x (u+bu).
+  //   act = SiLU (SwiGlu) or tanh-approximation GELU (GeGlu, same as PyTorch gelu(approximate="tanh")).
+  //   params->M = 2h (weight rows), output columns = h. bias has 2h entries in the interleaved row order (0 for LLaMA).
   CUTLASS_DEVICE void swiglu_store(cutlass::gemm::GemmCoord tb,int thread_idx){
     constexpr int G=SWIGLU_G, MVO=MV/2;
-    static_assert(G%V==0 && TM%(2*G)==0, "SwiGLU: 타일 M 이 2*SWIGLU_G 의 배수여야 gate · up 짝이 한 타일 안에 있다");
+    static_assert(G%V==0 && TM%(2*G)==0, "SwiGLU: tile M must be a multiple of 2*SWIGLU_G so that each gate/up pair lies in one tile");
     const int M=params->M, Mo=M/2, Nreal=params->N, m0=tb.m()*TM, n0=tb.n()*TN;
     using VecT=cute::uint_bit_t<128>;
     cutlass::NumericArrayConverter<half_t,float,8,cutlass::FloatRoundStyle::round_to_nearest> conv{};
     half_t* __restrict__ out=params->out;
     for(int idx=thread_idx; idx<MVO*TN; idx+=NTH){
       const int o=idx%MVO, nl=idx/MVO, ng=n0+nl;
-      const int lg=(o*V/G)*2*G+(o*V)%G, lu=lg+G;          // 타일 안 gate · up 행
-      const int og=m0/2+o*V;                               // 출력 열 (h 축)
+      const int lg=(o*V/G)*2*G+(o*V)%G, lu=lg+G;          // gate and up rows inside the tile
+      const int og=m0/2+o*V;                               // output column (h axis)
       if(ng>=Nreal || m0+lu>=M) continue;
       const float* qg=t+off(lg,nl); const float* qu=t+off(lu,nl);
       const float* bg=params->bias+m0+lg; const float* bu=params->bias+m0+lu;
@@ -750,7 +743,7 @@ struct Fc2DirectEpi {
 };
 #if defined(FC1_SWIGLU) || defined(FC1_GEGLU)
 #ifndef H_TOKEN
-#error "FC1_SWIGLU · FC1_GEGLU 는 H_TOKEN (fc1 직접 에필로그) 이 필요하다"
+#error "FC1_SWIGLU / FC1_GEGLU require H_TOKEN (direct fc1 epilogue)"
 #endif
 #ifdef FC1_GEGLU
 constexpr Act FC1_ACT=Act::GeGlu;
@@ -761,18 +754,17 @@ constexpr Act FC1_ACT=Act::SwiGlu;
 constexpr Act FC1_ACT=Act::Gelu;
 #endif
 #ifdef NO_EVT
-// EVT · SparseGemmWithVisitor 를 거치지 않는 경로 (-DNO_EVT, H_TOKEN · FC2_SPLITK 필요).
-//   EVT 출력 맵은 warp N=16 을 거부한다. Mma 와 누산기 조각 읽기만 쓰면 타일 N=32 가 된다.
-// 11/20 정밀도 인자: FP16 과 INT8 이 같은 메인 루프 템플릿을 쓴다. 정밀도마다 다른 것은 원소형 · 누산형 · mma 명령 모양 · 정렬뿐이다.
-//   PrecF16 는 이전 NE 와 같은 타입을 만든다 (FP16 SASS 불변, 11/20 확인).
+// Path without epilogue visitor trees and SparseGemmWithVisitor (-DNO_EVT, needs H_TOKEN and FC2_SPLITK).
+//   The visitor-tree output map rejects warp N=16. Using only Mma and the accumulator fragment iterator allows tile N=32.
+// Precision argument: FP16 and INT8 share the same main-loop template. Only the element type, accumulator type, mma instruction shape and alignment differ.
 struct PrecF16 { using E=half_t; using Acc=EAcc; using Inst=OP; using MathOp=cutlass::arch::OpMultiplyAdd; static constexpr int kAlignA=AlignA, kAlignB=AlignB, kTileK=64; };
 struct PrecI8  { using E=int8_t; using Acc=int32_t; using Inst=cutlass::gemm::GemmShape<16,8,64>; using MathOp=cutlass::arch::OpMultiplyAddSaturate; static constexpr int kAlignA=16, kAlignB=16, kTileK=128; };
 template<class TB,class WP,class LB,int ST,int KK=0,bool BNP=false,class PR=PrecF16>
 struct NE {
   using Mma0=typename cutlass::gemm::threadblock::DefaultSparseMma<typename PR::E,LA,PR::kAlignA,typename PR::E,LB,PR::kAlignB,typename PR::Acc,LC,
       cutlass::arch::OpClassTensorOp,cutlass::arch::Sm80,TB,WP,typename PR::Inst,ST,typename PR::MathOp>::ThreadblockMma;
-#ifdef MLOOP_OPT   // 11/16: 메인 루프 수정판 (mma_sparse_multistage_opt.h)
-#ifdef MLOOP_CLD   // A ld = K/2 (압축), B ld = K (ColumnMajor). 실행부에서 같은지 검사한다.
+#ifdef MLOOP_OPT   // modified main loop (mma_sparse_multistage_opt.h)
+#ifdef MLOOP_CLD   // A ld = K/2 (packed), B ld = K (ColumnMajor). Checked at run time.
   using Mma=typename cutlass::gemm::threadblock::ToSparseMmaOpt<Mma0,KK/2,KK,BNP>::type;
 #else
   using Mma=typename cutlass::gemm::threadblock::ToSparseMmaOpt<Mma0>::type;
@@ -786,7 +778,7 @@ struct NE {
   struct OutputOp {};
   struct OutputTileIterator { struct Params{}; struct TensorRef{}; static const int kElementsPerAccess=4; };
 };
-// split-K 부분합: 누산기를 P[z][m][n] 에 f32 로 바로 쓴다. 합산 · bias 는 fc2_splitk_reduce 가 한다.
+// split-K partial sums: accumulators are written directly to P[z][m][n] as f32. fc2_splitk_reduce does the sum and bias.
 template<class TB,class WP,class BaseEpi>
 struct Fc2PartEpi {
   static constexpr int TM=TB::kM, TN=TB::kN, WM=WP::kM, WN=WP::kN, WCM=TM/WM, WCN=TN/WN;
@@ -819,12 +811,12 @@ struct Fc2PartEpi {
   }
   Params const* params; int warp,lane;
 };
-#ifdef MLOOP_CLD1   // fc1 은 입력이 TRT 버퍼라 B 술어를 못 빼서 CLD 이득이 없다 (188 대 187). 기본은 끔.
+#ifdef MLOOP_CLD1   // fc1 input is the TensorRT buffer, so B predicates cannot be dropped and CLD brings no gain. Off by default.
 using N1=NE<TBS1,WPS1,cutlass::layout::ColumnMajor,ST1,MLP_K1>;
 #else
 using N1=NE<TBS1,WPS1,cutlass::layout::ColumnMajor,ST1>;
 #endif
-#ifdef MLOOP_BNOPRED   // fc2 B (H) 술어 생략. H 는 N_PAD 행이라 타일 배수로 올려 읽어도 버퍼 안 (실행부 검사).
+#ifdef MLOOP_BNOPRED   // skip fc2 B (H) predicates. H has N_PAD rows, so reading up to a tile multiple stays inside the buffer (checked at run time).
 using N2=NE<TBS2,WPS2,LB2,ST2,MLP_K2,true>;
 #else
 using N2=NE<TBS2,WPS2,LB2,ST2,MLP_K2>;
@@ -837,10 +829,10 @@ constexpr Act kFc1Gelu=Act::None;
 constexpr Act kFc1Gelu=FC1_ACT;
 #endif
 #ifdef FC1_DENSE2
-// dense fc1: sparse 와 같은 TB · WP · 스테이지, 명령 형태만 16x8x16 (dense mma.sync)
+// dense fc1: same TB, WP and stages as sparse; only the instruction shape is 16x8x16 (dense mma.sync)
 struct N1D {
   using Mma=typename cutlass::gemm::threadblock::DefaultMma<half_t,LA,AlignA,half_t,cutlass::layout::ColumnMajor,AlignB,EAcc,LC,
-#ifdef FC1_DTK   // 11/24 dense 대조판 K 타일 (TRT dense fc1 처럼 K32 로 smem 을 줄여 256 스레드 타일 · SM 당 8 warp). 플래그 없으면 SASS 불변
+#ifdef FC1_DTK   // K tile of the dense variant (K 32 reduces shared memory, as in TensorRT dense fc1)
       cutlass::arch::OpClassTensorOp,cutlass::arch::Sm80,cutlass::gemm::GemmShape<TBS1::kM,TBS1::kN,FC1_DTK>,cutlass::gemm::GemmShape<WPS1::kM,WPS1::kN,FC1_DTK>,cutlass::gemm::GemmShape<16,8,16>,ST1,cutlass::arch::OpMultiplyAdd>::ThreadblockMma;
 #else
       cutlass::arch::OpClassTensorOp,cutlass::arch::Sm80,TBS1,WPS1,cutlass::gemm::GemmShape<16,8,16>,ST1,cutlass::arch::OpMultiplyAdd>::ThreadblockMma;
@@ -863,8 +855,8 @@ using KP=cutlass::gemm::kernel::SparseGemmWithEpilogueVisitorSplitK<typename N2:
 using EpiD=Fc2DirectEpi<TBS2,WPS2,typename GB2X::Gemm::GemmKernel::Epilogue>;
 using KD=cutlass::gemm::kernel::SparseGemmWithEpilogueVisitorSplitK<typename GB2X::Gemm::GemmKernel::Mma,EpiD,Swz2>;
 #ifdef H_TOKEN
-static_assert(TB1_M<=128, "fc1 M 타일 256 + H_TOKEN 은 출력이 틀린다 (원인 미확인)");
-// fc1 도 직접 에필로그. H 를 TRT 처럼 token-major [Np,K] 로 쓰고, fc2 는 그 H 를 ColumnMajor(M88) 로 읽는다.
+static_assert(TB1_M<=128, "fc1 M tile 256 with H_TOKEN is not supported");
+// fc1 also uses the direct epilogue. H is stored token-major [Np,K] (as TensorRT does) and fc2 reads it as ColumnMajor (M88).
 using EpiD1=Fc2DirectEpi<TBS1,WPS1,typename GB1X::Gemm::GemmKernel::Epilogue,FC1_ACT>;
 using KD1=cutlass::gemm::kernel::SparseGemmWithEpilogueVisitorSplitK<typename GB1X::Gemm::GemmKernel::Mma,EpiD1,Swz1>;
 #endif
@@ -876,7 +868,7 @@ using GK1=KD1; using GK2=KD;
 using GK1=typename GB1X::Gemm::GemmKernel; using GK2=typename GB2X::Gemm::GemmKernel;
 #endif
 
-#ifndef MLP_INT8   // ── 여기부터 파일 끝까지 FP16 호스트 · 보조 커널. INT8 은 파일 끝의 #else 구간 ──
+#ifndef MLP_INT8   // -- from here to #else: FP16 host code and helper kernels. INT8 is the #else section at the end of the file --
 #ifndef DN1_M
 #define DN1_M 128
 #endif
@@ -932,14 +924,14 @@ static std::vector<char> rb(const char* p,size_t bytes){ FILE* f=fopen(p,"rb"); 
   std::vector<char> v(bytes); size_t n=fread(v.data(),1,bytes,f); fclose(f); if(n!=bytes){printf("size mismatch %s\n",p);exit(1);} return v; }
 
 #ifdef SHARED_BUF
-// 11/21 grid: 블록(플러그인 인스턴스)마다 잡던 중간 버퍼 H (M1 x N_PAD) · Hin (K1 x N_PAD) 를 .so 안 정적 풀 하나로 공유한다.
-//   블록은 한 스트림에서 차례로 돌고 H · Hin 은 블록 안에서만 쓰여 공유해도 된다. 384 해상도 b128 (행 7.4만) 에서 블록당 0.76 GB x 24 를 피한다.
-//   더 큰 요청이 오면 새로 잡고 옛 버퍼는 풀지 않는다 (먼저 초기화한 블록이 옛 주소를 들고 있다). 커널 기계어는 같다.
+// The intermediate buffers H (M1 x N_PAD) and Hin (K1 x N_PAD) are shared by all blocks (plugin instances) through one static pool in the .so.
+//   Blocks run one after another on a stream and H, Hin are used only inside a block. This avoids one buffer per block at large batch.
+//   A larger request allocates a new buffer and the old one is kept (blocks initialized earlier hold its address).
 template<int TAG> struct SBuf { half_t* p=nullptr; half_t* get() const { return p; }
   void reset(size_t n){ static half_t* gp=nullptr; static size_t gn=0; if(n>gn){ void* q=nullptr; if(cudaMalloc(&q,n*sizeof(half_t))==cudaSuccess){ gp=(half_t*)q; gn=n; } } p=gp; } };
 #endif
 struct MLP_CLASS::Impl {
-  int M1,K1,M2,K2; static constexpr int N_PAD=N_PAD_MAX;   // 토큰 상한(ViT-L=197). 과대할당은 GPU 메모리 낭비 → 24블록에서 치명적
+  int M1,K1,M2,K2; static constexpr int N_PAD=N_PAD_MAX;   // upper bound on rows; over-allocation wastes GPU memory in every block
 #ifndef FC1_ONLY
   // fc2 sparse
   cutlass::HostTensor<half_t,LA> A2; cutlass::HostTensor<typename GK2::ElementE, typename GK2::LayoutE> E2;
@@ -965,11 +957,11 @@ struct MLP_CLASS::Impl {
   cutlass::device_memory::allocation<half_t> xpad, H, Y;
 #endif
 #ifdef FC2_SPLITK
-  cutlass::device_memory::allocation<float> P2;   // fc2 split-K 부분합 [S][M2][Hld]
+  cutlass::device_memory::allocation<float> P2;   // fc2 split-K partial sums [S][M2][Hld]
   bool k_smem_set=false;
 #endif
   int last_Np=-1, last_Ngemm=-1;
-  const void* res=nullptr;   // MLP_RESLN: fc2 에필로그에 더할 residual (run2 가 설정)
+  const void* res=nullptr;   // MLP_RESLN: residual added in the fc2 epilogue (set by run2)
 #ifdef MLP_RESLN
 #ifdef SHARED_BUF
   SBuf<1> Hin;
@@ -981,22 +973,22 @@ struct MLP_CLASS::Impl {
 #ifdef MLP_LN1
   cutlass::device_memory::allocation<float> l1g, l1b; float eps1=1e-6f;
 #endif
-  void* last_out=nullptr; const void* last_in=nullptr;   // TRANSPOSED_EPI: fc2 가 out_dev 에 직접 쓰므로 포인터 변경 감지 필요
+  void* last_out=nullptr; const void* last_in=nullptr;   // TRANSPOSED_EPI: fc2 writes to out_dev directly, so pointer changes must be detected
 };
 
-// block>=0 → data/allblk/vitL_b{NN}_*  |  block<0 → 기존 block0 전용 파일
+// block>=0 -> data/allblk/<prefix>_b{NN}_*  |  block<0 -> block-0 files
 namespace {
 struct WPaths {
   std::string fc1_pk, fc1_mt, fc1_b, fc2_pk, fc2_mt, fc2_b, fc1_w;
   WPaths(int blk){
 #ifndef LEGACY_BLOCK0
-    if(blk<0){ printf("fused_mlp: block 속성 필수(>=0). 수술 스크립트 확인.\n"); exit(1); }
+    if(blk<0){ printf("fused_mlp: the block attribute is required (>=0).\n"); exit(1); }
 #endif
     if(blk>=0){
       char t[64]; snprintf(t,sizeof(t),"data/allblk/" MLP_DATA "_b%02d",blk); std::string p(t);
       fc1_pk=p+"_fc1_packed.bin"; fc1_mt=p+"_fc1_meta.bin"; fc1_b=p+"_fc1_bias.bin";
       fc2_pk=p+"_fc2_packed.bin"; fc2_mt=p+"_fc2_meta.bin"; fc2_b=p+"_fc2_bias.bin";
-      fc1_w =p+"_fc1_dense.bin";   // dense 변형은 전 블록 모드 미지원(필요시 추가 추출)
+      fc1_w =p+"_fc1_dense.bin";   // the dense variant is not available in all-block mode
     } else {
       fc1_pk="data/vitL_A_packed.bin"; fc1_mt="data/vitL_E_meta_rm.bin"; fc1_b="data/vitL_bias.bin";
       fc2_pk="data/vitL_fc2_A_packed.bin"; fc2_mt="data/vitL_fc2_E_meta_rm.bin"; fc2_b="data/vitL_fc2_bias.bin";
@@ -1009,14 +1001,14 @@ struct WPaths {
 MLP_CLASS::MLP_CLASS(int M1,int K1,int M2,int K2,int block){
   impl_=new Impl(); auto& I=*impl_; I.M1=M1;I.K1=K1;I.M2=M2;I.K2=K2;
   const WPaths P(block);
-  // ── fc2 sparse 로드 ──
+  // -- load fc2 sparse weights --
 #ifndef FC1_ONLY
   { using G=GK2; using EE=typename G::ElementE; using LRO=typename G::LayoutE;
     int Kc=K2/G::kSparse, Ke=K2/G::kSparse/G::kElementsPerElementE;
     I.A2.reset({M2,Kc}); I.E2.reset({M2,Ke}); cutlass::HostTensor<EE,cutlass::layout::RowMajor> Erm({M2,Ke});
     { auto v=rb(P.fc2_pk.c_str(),(size_t)M2*Kc*2); memcpy(I.A2.host_data(),v.data(),v.size()); }
     { auto v=rb(P.fc2_mt.c_str(),(size_t)M2*Ke*sizeof(EE)); memcpy(Erm.host_data(),v.data(),v.size()); }
-#ifdef FC2_REGDIRECT   // 11/24: fc2 행 재배치 (packed · meta 같은 순서). 2:4 는 K 방향이라 행을 바꿔도 그대로다
+#ifdef FC2_REGDIRECT   // fc2 row permutation (packed and metadata in the same order). 2:4 is along K, so permuting rows keeps it
     { std::vector<half_t> pa(I.A2.host_data(),I.A2.host_data()+(size_t)M2*Kc); std::vector<EE> pe(Erm.host_data(),Erm.host_data()+(size_t)M2*Ke);
       for(int r=0;r<M2;r++){ const int b=r/64*64, l=r%64, src=b+(l%8)*8+l/8;
         memcpy(I.A2.host_data()+(size_t)r*Kc,pa.data()+(size_t)src*Kc,Kc*sizeof(half_t)); memcpy(Erm.host_data()+(size_t)r*Ke,pe.data()+(size_t)src*Ke,Ke*sizeof(EE)); } }
@@ -1081,20 +1073,20 @@ MLP_CLASS::~MLP_CLASS(){ delete impl_; }
 
 int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream){
   auto& I=*impl_; int Np=(N+7)/8*8; if(Np>Impl::N_PAD) return -2;
-  // ── 패딩 제거 (NOPAD_N) — DeiT-S 에서 검증한 구조를 그대로 옮긴다 ──
-  //   Ngemm = GEMM 문제크기의 N. 실제 토큰 수를 주면 CUTLASS 타일 predication 이
-  //           마지막 타일을 막아 입력 X 의 행 N 이상을 안 읽는다 → 그래프의 Pad 노드 불필요.
-  //   Hld   = 내부 H 버퍼의 leading dimension. **반드시 Np(8의 배수) 유지.**
-  //           H 는 [M1,Hld] row-major 라 행 m 의 시작이 m*Hld 다. Hld=197 이면 197%8=5 이라
-  //           m=1 부터 16바이트 경계가 깨져 128비트 접근이 misaligned address 로 죽는다(실측).
-  //   H 의 열 N..Np-1 은 fc1 이 안 쓰고 fc2 도 안 읽는다(문제크기가 Ngemm). 열 독립이라 무해.
-  //   ⚠ 전제: dim%8==0 (토큰축 stride). 깨지면 조용히 틀리므로 런타임에 크게 실패시킨다.
+  // -- no padding (NOPAD_N) --
+  //   Ngemm = N of the GEMM problem size. With the real token count, CUTLASS tile predication guards the
+  //           last tile and rows >= N of the input X are never read -> no Pad node in the graph.
+  //   Hld   = leading dimension of the internal H buffer. It must stay at Np (a multiple of 8).
+  //           H is [M1,Hld] row-major, so row m starts at m*Hld. With Hld=197 (197%8=5) the 16 B
+  //           boundary breaks from m=1 and 128-bit accesses fault with a misaligned address.
+  //   Columns N..Np-1 of H are neither written by fc1 nor read by fc2 (problem size is Ngemm).
+  //   Requirement: dim%8==0 (token-axis stride). A violation would be silently wrong, so it fails loudly at run time.
 #ifdef H_TOKEN
   const int LdB = I.K2;       // H[Np,K2]
-#ifdef MLOOP_CLD   // 메인 루프가 ld 를 컴파일 상수로 쓴다. 다르면 조용히 틀리므로 실패시킨다.
+#ifdef MLOOP_CLD   // the main loop uses ld as a compile-time constant; a mismatch would be silently wrong, so fail
   if (I.K1!=MLP_K1 || I.K2!=MLP_K2 || I.A1.layout().stride(0)!=MLP_K1/2 || I.A2.layout().stride(0)!=MLP_K2/2
-      || I.M1%TBS1::kM || I.M2%TBS2::kM) {   // A 술어를 생략하므로 M 은 타일 배수여야 한다
-    fprintf(stderr,"[fused_mlp/MLOOP_CLD] FATAL: ld 불일치 K1=%d K2=%d A1ld=%d A2ld=%d\n",I.K1,I.K2,(int)I.A1.layout().stride(0),(int)I.A2.layout().stride(0));
+      || I.M1%TBS1::kM || I.M2%TBS2::kM) {   // A predicates are skipped, so M must be a tile multiple
+    fprintf(stderr,"[fused_mlp/MLOOP_CLD] FATAL: ld mismatch K1=%d K2=%d A1ld=%d A2ld=%d\n",I.K1,I.K2,(int)I.A1.layout().stride(0),(int)I.A2.layout().stride(0));
     return -9; }
 #endif
 #else
@@ -1106,14 +1098,14 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
 #endif
 #ifdef NOPAD_N
   if ((I.K1 % 8) || (I.M2 % 8)) {
-    fprintf(stderr, "[fused_mlp/NOPAD_N] FATAL: dim 이 8의 배수가 아니다 (K1=%d, M2=%d)\n", I.K1, I.M2);
+    fprintf(stderr, "[fused_mlp/NOPAD_N] FATAL: dim is not a multiple of 8 (K1=%d, M2=%d)\n", I.K1, I.M2);
     return -3;
   }
 #ifdef HLD_ALIGN
-  const int Ngemm = N, Hld = (N+HLD_ALIGN-1)/HLD_ALIGN*HLD_ALIGN;   // H 행 간격을 L2 블록 배수로
+  const int Ngemm = N, Hld = (N+HLD_ALIGN-1)/HLD_ALIGN*HLD_ALIGN;   // row pitch of H as a multiple of the L2 block
 #ifdef MLOOP_BNOPRED
   if ((Ngemm+TBS2::kN-1)/TBS2::kN*TBS2::kN > Impl::N_PAD || I.M1!=I.K2) {
-    fprintf(stderr,"[fused_mlp/MLOOP_BNOPRED] FATAL: H 버퍼가 타일 배수 N 을 못 담는다 (N=%d, N_PAD=%d)\n",Ngemm,Impl::N_PAD); return -10; }
+    fprintf(stderr,"[fused_mlp/MLOOP_BNOPRED] FATAL: the H buffer cannot hold N rounded up to a tile multiple (N=%d, N_PAD=%d)\n",Ngemm,Impl::N_PAD); return -10; }
 #endif
 #else
   const int Ngemm = N, Hld = Np;
@@ -1121,8 +1113,8 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
 #else
   const int Ngemm = Np, Hld = Np;
 #endif
-  // ※ CUTLASS sparse GEMM 은 problem_size.n() % 8 == 0 을 강제(sparse_gemm.h can_implement).
-  //   N=197 은 불가 → Np=200 으로 패딩해야 하고, 그래서 x 를 패딩 버퍼로 복사해야 한다.
+  // CUTLASS sparse GEMM requires problem_size.n() % 8 == 0 (sparse_gemm.h can_implement).
+  //   N=197 is not allowed -> pad to Np=200, which means copying x into a padded buffer.
 #ifdef NO_EVT
   { using K=KD1;
     cutlass::gemm::GemmCoord prob{I.M1,Ngemm,I.K1};
@@ -1136,7 +1128,7 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
         typename K::Mma::IteratorB::TensorRef((half_t*)x_dev,cutlass::layout::ColumnMajor(I.K1)),
         typename K::Mma::IteratorE::TensorRef(I.E1.device_data(),I.E1.layout()),
 #if defined(FC1_ONLY) && defined(H_TOKEN)
-        // 11/19 TLF1: fc1(+GELU) 만. H_TOKEN 이라 출력이 [N,M1] token-major → 플러그인 출력에 바로 쓴다 (행 < N 만 씀).
+        // fc1 (+GELU) only. With H_TOKEN the output is [N,M1] token-major and is written straight to the plugin output (rows < N only).
         typename EpiD1::FusionCallbacks::Arguments{ (half_t*)out_dev, I.b1d.get(), I.M1, N });
 #else
         typename EpiD1::FusionCallbacks::Arguments{ I.H.get(), I.b1d.get(), I.M1, N });
@@ -1170,7 +1162,7 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
           case 8: launch_reduce_res<8>(P,I.M2,Hld,N,I.b2d.get(),rs,yo,stream); break; default: return -4; }
         return cudaGetLastError()==cudaSuccess? 0 : -1; }
 #else
-      if(I.res) return -7;   // MLP_RESLN: split-K reduce 경로는 residual 미지원
+      if(I.res) return -7;   // MLP_RESLN: the split-K reduce path does not support the residual
 #endif
       const float* P=I.P2.get(); half_t* yo=(half_t*)out_dev;
       switch(S){ case 2: launch_reduce<2>(P,I.M2,Hld,N,I.b2d.get(),yo,stream); break; case 3: launch_reduce<3>(P,I.M2,Hld,N,I.b2d.get(),yo,stream); break;
@@ -1202,8 +1194,8 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
   cudaMemcpyAsync(I.xpad.get(), x_dev, sizeof(half_t)*(size_t)N*I.K1, cudaMemcpyDeviceToDevice, stream);
 #endif
 #ifdef TRANSPOSED_EPI
-  // fc2 가 out_dev 로 직접 쓰므로, 출력 포인터가 바뀌면 반드시 재초기화
-  // Ngemm 도 비교한다: NOPAD_N 에서 N=196 · 197 은 Np 가 같아서, 버퍼 주소까지 같으면 이전 문제크기로 돈다
+  // fc2 writes to out_dev directly, so a changed output pointer requires re-initialization.
+  // Ngemm is compared too: with NOPAD_N, N=196 and 197 have the same Np, and an unchanged buffer address would keep the previous problem size.
   const bool need_init = (Np!=I.last_Np) || (Ngemm!=I.last_Ngemm) || (out_dev!=I.last_out) || (x_dev!=I.last_in);
 #else
   const bool need_init = (Np!=I.last_Np) || (Ngemm!=I.last_Ngemm);
@@ -1221,7 +1213,7 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
     { using G=GB1X::Gemm;
       typename GB1X::Bias::Arguments b{ I.b1d.get(), EComp(0), {cute::_1{},cute::_0{},int64_t(I.M1)} };
 #ifdef FC1_ONLY
-      // 전치 에필로그: out[n*M1+m] 로 직접 저장 → 별도 transpose 커널 없음
+      // transposed epilogue: stores directly to out[n*M1+m] -> no separate transpose kernel
       typename GB1X::Output::Arguments o{ (EOut*)out_dev, {int64_t(Hld),cute::_1{},int64_t(I.M1)*Hld}, I.M1, N };
 #else
       typename GB1X::Output::Arguments o{ I.H.get(), {int64_t(Hld),cute::_1{},int64_t(I.M1)*Hld} };
@@ -1247,7 +1239,7 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
     { using G=GB2X::Gemm;
       typename GB2X::Bias::Arguments b{ I.b2d.get(), EComp(0), {cute::_1{},cute::_0{},int64_t(I.M2)} };
 #ifdef TRANSPOSED_EPI
-      // 에필로그가 곧바로 out[n*M2+m] (token-major) 로 저장 → 중간 Y 및 transpose 커널 불필요
+      // the epilogue stores directly to out[n*M2+m] (token-major) -> no intermediate Y and no transpose kernel
       typename GB2X::Output::Arguments o{ (EOut*)out_dev, {int64_t(Hld),cute::_1{},int64_t(I.M2)*Hld}, I.M2, N };
 #else
       typename GB2X::Output::Arguments o{ I.Y.get(), {int64_t(Hld),cute::_1{},int64_t(I.M2)*Hld} };
@@ -1285,7 +1277,7 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
   { using K=GB2K::Kernel;
     const int S=(I.M2%2==0)? fc2_split_slices(I.M2,Ngemm,K::Mma::Shape::kM,K::Mma::Shape::kN) : 1;
     if(S>=2){
-      static_assert(std::is_same<typename K::LayoutE, typename GB2X::Gemm::GemmKernel::LayoutE>::value, "meta layout 공용 불가");
+      static_assert(std::is_same<typename K::LayoutE, typename GB2X::Gemm::GemmKernel::LayoutE>::value, "metadata layout cannot be shared");
       size_t need=(size_t)S*I.M2*Hld; if(I.P2.size()<need) I.P2.reset(need);
       cutlass::gemm::GemmCoord prob{I.M2,Ngemm,I.K2};
       Swz2 sw; auto grid_shape=sw.get_tiled_shape(prob,{K::Mma::Shape::kM,K::Mma::Shape::kN,K::Mma::Shape::kK},S);
@@ -1295,7 +1287,7 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
           typename K::Mma::IteratorB::TensorRef((half_t*)I.H.get(), LB2(LdB)),
           typename K::Mma::IteratorE::TensorRef(I.E2.device_data(), I.E2.layout()),
           typename GB2K::EVTOut::Arguments{ {}, o });
-      // EVT store 범위 검사는 (m,n,l) < problem_shape 다. 기본 L=1 이면 z>=1 조각의 store 가 전부 버려진다 → L=S.
+      // The visitor-tree store bound check is (m,n,l) < problem_shape. With the default L=1 all stores of slices z>=1 are dropped -> L=S.
       p.problem_shape = cute::make_shape(int32_t(I.M2), int32_t(Ngemm), int32_t(S));
       int smem=int(sizeof(typename K::SharedStorage));
       if(!I.k_smem_set && smem>=(48<<10)){
@@ -1342,10 +1334,10 @@ int MLP_CLASS::run(const void* x_dev, void* out_dev, int N, cudaStream_t stream)
 }
 
 #ifdef MLP_RESLN
-// ── residual add + LayerNorm (MLP_RESLN, 11/19) ──
-//   s = x + p (fp16, TRT 와 같은 순서) → s (fc2 에필로그가 residual 로 다시 읽고 같은 자리에 덮어쓴다). x 가 null 이면 s = p, s 는 쓰지 않는다 (LN1 용).
-//   h = LN(s) * g + b. 행 하나 = CTA 하나, 스레드당 8원소 (128비트). 통계는 f32, 2단계.
-//   pB>0: p 가 [N,B,D] 순서 (출력 행 r=b*pN+n 이 p 의 행 n*pB+b). hB>0: h 를 [N,B,D] 순서로 쓴다.
+// -- residual add + LayerNorm (MLP_RESLN) --
+//   s = x + p (fp16, same order as TensorRT) -> s (the fc2 epilogue reads it back as the residual and overwrites it in place). If x is null, s = p and s is not written (LN1).
+//   h = LN(s) * g + b. One row = one CTA, 8 elements per thread (128 bit). Statistics in f32, two passes.
+//   pB>0: p is in [N,B,D] order (output row r=b*pN+n is row n*pB+b of p). hB>0: h is written in [N,B,D] order.
 __device__ __forceinline__ float blk_sum(float v,float* sh){
   for(int o=16;o;o>>=1) v+=__shfl_xor_sync(0xffffffffu,v,o);
   const int w=threadIdx.x>>5, l=threadIdx.x&31, nw=blockDim.x>>5;
@@ -1378,8 +1370,8 @@ __global__ void __launch_bounds__(256) add_ln_kernel(const __half* __restrict__ 
     *reinterpret_cast<uint4*>(h+oh)=ho; }
 }
 #ifdef LN_WARP
-// 11/19 (b1): 행 하나 = warp 하나. lane 당 NV 개의 uint4 (8 half), 열 = (j*32+lane)*8. __syncthreads 없음, g/b 는 처음에 읽는다.
-//   의미는 add_ln_kernel 과 같다 (s = x+p fp16, f32 2단계 통계, pB/hB 행 치환).
+// One row = one warp. NV uint4 (8 half) per lane, column = (j*32+lane)*8. No __syncthreads; g/b are read first.
+//   Same semantics as add_ln_kernel (s = x+p in fp16, two-pass f32 statistics, pB/hB row permutation).
 template<int NV> __global__ void __launch_bounds__(128) add_ln_warp(const __half* __restrict__ p,const __half* __restrict__ x,__half* __restrict__ s,__half* __restrict__ h,
     const float* __restrict__ g,const float* __restrict__ b,int Nrow,float eps,int pB,int pN,int hB,int hN){
   constexpr int D=NV*256;
@@ -1447,14 +1439,14 @@ int MLP_CLASS::run2(const void* p_dev,const void* x_dev,void* out_dev,int N,cuda
 #endif
 }
 #endif
-#else   // ── MLP_INT8: INT8 2:4 sparse MLP (11/20, 이전 i8fc2-a6000-1120/i8mlp.cu 를 합침) ──
-// 같은 설계를 INT8 로: LN2 + 양자화 → sparse fc1 + tanh GELU + 양자화 → sparse fc2 + 채널 scale · bias · 잔차.
-//   메인 루프는 FP16 과 같은 NE 템플릿 (PrecI8), 커널 껍데기도 같은 SparseGemmWithEpilogueVisitorSplitK. 정밀도마다 다른 것은 epilogue 뿐이다.
-//   epilogue 는 TRT I8St 커널 기계어의 연산 순서를 따른다 (docs/최신/커널/2026-11-20_INT8_sparseMLP_플러그인_경계제거.md):
-//   fc1 (cap_I8St/m0079): x = acc·α[m] + bias_f32[m] → u = (0.0356774·x·x + 0.797885)·x → t = tanh.approx(u) → (t·x + x)·0.5·(1/s_next) → s8 포화 → [tok, H]
-//   fc2 (m0080): f16(acc·s[m]) → + bias (f16) → 잔차 + · → [tok, D] f16
-//   빌드: FP16 과 같은 플래그 + -DMLP_INT8 (-ftz=true). 타일 매크로도 같다 (TB1_* · WP1_* · ST1 / TB2_* · WP2_* · ST2), 타일 K 는 128 (INT8 128 = FP16 64 와 같은 바이트).
-//   -DFC1_DIRECT: fc1 을 smem 없이 레지스터에서 바로 저장 (W1 행 재배치). -DMLOOP_OPT -DMLOOP_CLD: 메인 루프 수정판 (B 술어 생략, run_ln 경로 전용). -DI8_TEST: 단독 시험 main.
+#else   // -- MLP_INT8: INT8 2:4 sparse MLP --
+// The same design in INT8: LN2 + quantize -> sparse fc1 + tanh GELU + quantize -> sparse fc2 + channel scale, bias, residual.
+//   The main loop is the same NE template as FP16 (PrecI8) and the kernel class is the same SparseGemmWithEpilogueVisitorSplitK. Only the epilogue differs.
+//   The epilogue follows the arithmetic order of the TensorRT INT8 kernels:
+//   fc1: x = acc*alpha[m] + bias_f32[m] -> u = (0.0356774*x*x + 0.797885)*x -> t = tanh.approx(u) -> (t*x + x)*0.5*(1/s_next) -> saturate to s8 -> [tok, H]
+//   fc2: f16(acc*s[m]) -> + bias (f16) -> + residual -> [tok, D] f16
+//   Build: FP16 flags + -DMLP_INT8 (-ftz=true). Same tile macros (TB1_*, WP1_*, ST1 / TB2_*, WP2_*, ST2); tile K is 128 (INT8 128 = same bytes as FP16 64).
+//   -DFC1_DIRECT: fc1 stores from registers without shared memory (W1 rows permuted). -DMLOOP_OPT -DMLOOP_CLD: modified main loop (B predicates skipped, run_ln path only). -DI8_TEST: standalone test main.
 #include "cutlass/device_kernel.h"
 #include "cutlass/gemm/threadblock/threadblock_swizzle.h"
 #include <algorithm>
@@ -1463,7 +1455,7 @@ int MLP_CLASS::run2(const void* p_dev,const void* x_dev,void* out_dev,int N,cuda
 #define MLP_K2 4096
 #endif
 __device__ __forceinline__ float i8_tanh_approx(float x){ float y; asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
-__device__ __forceinline__ int i8_f2s8(float x){   // F2IP.S8.F32 (포화), 가장 가까운 짝수
+__device__ __forceinline__ int i8_f2s8(float x){   // F2IP.S8.F32 (saturating), round to nearest even
   int r;
 #ifdef F2I_RZ
   asm("cvt.rzi.sat.s8.f32 %0, %1;" : "=r"(r) : "f"(x));
@@ -1471,8 +1463,8 @@ __device__ __forceinline__ int i8_f2s8(float x){   // F2IP.S8.F32 (포화), 가�
   asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(r) : "f"(x));
 #endif
   return r; }
-// 11/23 -DI8_F2IP: TRT 처럼 F2IP.S8.F32 (float 2개 → s8 2개 묶음) 를 내게 한다.
-//   cvt.r?i.sat.s32.f32 + cvt.pack.sat.s8.s32.b32 를 ptxas 가 F2IP 하나로 합친다 (F2I 4 + PRMT 3 → F2IP 2). s32 포화 뒤 s8 포화 = s8 포화라 값 같음.
+// -DI8_F2IP: emit F2IP.S8.F32 (two floats -> two packed s8), as TensorRT does.
+//   ptxas merges cvt.r?i.sat.s32.f32 + cvt.pack.sat.s8.s32.b32 into one F2IP. Saturating to s32 and then to s8 equals saturating to s8.
 __device__ __forceinline__ uint32_t i8_pack4(float a,float b,float c,float d){
   int ia,ib,ic,id; uint32_t lo,r;
 #ifdef F2I_RZ
@@ -1485,7 +1477,7 @@ __device__ __forceinline__ uint32_t i8_pack4(float a,float b,float c,float d){
   asm("cvt.pack.sat.s8.s32.b32 %0,%1,%2,0;":"=r"(lo):"r"(id),"r"(ic));
   asm("cvt.pack.sat.s8.s32.b32 %0,%1,%2,%3;":"=r"(r):"r"(ib),"r"(ia),"r"(lo));
   return r; }
-#ifdef I8_ERF   // 11/26: erf GELU 판 (timm 기본 nn.GELU). TRT 는 INT8 sparse + erf GELU 커널이 없어 fc1 을 dense 로 돈다. 식은 FP16 GeluAS 와 같은 A&S 7.1.25 (오차 2.5e-5)
+#ifdef I8_ERF   // erf GELU (timm default nn.GELU). Same A&S 7.1.25 form as FP16 GeluAS (error 2.5e-5)
 __device__ __forceinline__ float i8_gelu_q(float a,float al,float bi,float qi){
   const float x=__fadd_rn(__fmul_rn(a,al),bi), z=x*0.70710678f, az=fabsf(z);
   float t,e; asm("rcp.approx.ftz.f32 %0, %1;":"=f"(t):"f"(1.f+0.47047f*az)); asm("ex2.approx.ftz.f32 %0, %1;":"=f"(e):"f"(-1.44269502f*z*z));
@@ -1498,8 +1490,8 @@ __device__ __forceinline__ float i8_gelu_q(float a,float al,float bi,float qi){
   return __fmul_rn(__fmul_rn(__fmaf_rn(i8_tanh_approx(u),x,x),0.5f),qi); }
 #endif
 
-// 11/21 -DFC2_DENSE2: sparse 몫을 떼는 대조판. fc2 메인 루프만 CUTLASS dense (DefaultMma, mma 16x8x32 INT8). 같은 TB · WP · 스테이지 · epilogue.
-//   가중치는 같은 2:4 INT8 값을 0 포함 그대로 쓴다 (FP16 의 -DFC1_DENSE2 와 같은 방식).
+// -DFC2_DENSE2: control variant that isolates the sparse share. Only the fc2 main loop is CUTLASS dense (DefaultMma, mma 16x8x32 INT8). Same TB, WP, stages and epilogue.
+//   The weights are the same 2:4 INT8 values including the zeros (same approach as FP16 -DFC1_DENSE2).
 template<class TB,class WP,int ST> struct I8DenseNE {
   using Mma=typename cutlass::gemm::threadblock::DefaultMma<int8_t,LA,16,int8_t,cutlass::layout::ColumnMajor,16,int32_t,LC,
       cutlass::arch::OpClassTensorOp,cutlass::arch::Sm80,TB,WP,cutlass::gemm::GemmShape<16,8,32>,ST,cutlass::arch::OpMultiplyAddSaturate>::ThreadblockMma;
@@ -1511,12 +1503,12 @@ template<class TB,class WP,int ST> struct I8DenseNE {
 };
 template<int TM_,int TN_,int WM_,int WN_,int ST_,bool FC1,int KK,bool DN=false,bool GLU=false,int TK=PrecI8::kTileK,bool E16=false>
 struct I8Cfg {
-  using TB=cutlass::gemm::GemmShape<TM_,TN_,TK>; using WP=cutlass::gemm::GemmShape<WM_,WN_,TK>;   // 11/22 TK: fc2 K 타일 (-DI8_TK2), 기본 128
-  using NEt=typename std::conditional<DN,I8DenseNE<TB,WP,ST_>,NE<TB,WP,cutlass::layout::ColumnMajor,ST_,KK,true,PrecI8>>::type;   // FP16 과 같은 메인 루프 템플릿 (DN 이면 dense 대조)
+  using TB=cutlass::gemm::GemmShape<TM_,TN_,TK>; using WP=cutlass::gemm::GemmShape<WM_,WN_,TK>;   // TK: fc2 K tile (-DI8_TK2), default 128
+  using NEt=typename std::conditional<DN,I8DenseNE<TB,WP,ST_>,NE<TB,WP,cutlass::layout::ColumnMajor,ST_,KK,true,PrecI8>>::type;   // same main-loop template as FP16 (dense control if DN)
   using Mma=typename NEt::Mma;
   struct Epi {
     static constexpr int TM=TM_, TN=TN_, WM=WM_, WN=WN_, WCM=TM/WM, WCN=TN/WN, NTH=WCM*WCN*32, V=8, MV=TM/V;
-    static_assert((MV&(MV-1))==0 && NTH%MV==0, "스레드 하나가 m 벡터 하나");
+    static_assert((MV&(MV-1))==0 && NTH%MV==0, "one m vector per thread");
     using OutputOp=typename NEt::OutputOp; using OutputTileIterator=typename NEt::OutputTileIterator;
     struct FusionCallbacks {
       // fc1: out=int8 H, scale=α, biasf=f32 bias, qinv=1/s_next / fc2: out=f16 Y, scale=s, biash=f16 bias, res
@@ -1527,16 +1519,16 @@ struct I8Cfg {
     };
     using Params=typename FusionCallbacks::Params;
 #if defined(FC1_DIRECT) && defined(I8_FC1_SMEM0)
-    // 11/22 -DI8_FC1_SMEM0: FC1_DIRECT 는 fc1 epilogue 에서 smem 을 안 쓴다 → fc1 SharedStorage 를 최소로 (mainloop 몫만 남김).
-    //   그래야 TRT 처럼 fc1 256x128 s2 (warp 4x2) 가 블록당 smem 한도 (99 KB) 안에 든다 (기존: f32 타일 128 KB 로 init -3).
+    // -DI8_FC1_SMEM0: FC1_DIRECT does not use shared memory in the fc1 epilogue -> minimal fc1 SharedStorage (main-loop part only),
+    //   so that fc1 256x128 s2 (warp 4x2) fits in a 99 KB per-block shared-memory limit.
     struct SharedStorage { cutlass::AlignedArray<float,(FC1 && !GLU)? 4 : ((E16 && !FC1)? TM*TN/2 : TM*TN),16> t; };
 #else
-    struct SharedStorage { cutlass::AlignedArray<float,(E16 && !FC1)? TM*TN/2 : TM*TN,16> t; };   // 11/22 E16: fc2 는 f16(acc·s) 로 담아 절반
+    struct SharedStorage { cutlass::AlignedArray<float,(E16 && !FC1)? TM*TN/2 : TM*TN,16> t; };   // E16: fc2 keeps f16(acc*s), half the size
 #endif
     CUTLASS_DEVICE static int off(int m,int n){ return n*TM+(((m>>3)^((n>>1)&(MV-1)))<<3)+(m&7); }
     CUTLASS_DEVICE Epi(Params const& p,SharedStorage& s,int,int warp_idx,int lane_idx):params(&p),t(s.t.data()),warp(warp_idx%(WCM*WCN)),lane(lane_idx){}
 #ifdef I8_EPF
-    // 11/25: FC1_DIRECT · I8_FC2_DIRECT epilogue 가 읽을 scale · bias (채널 c0g..c0g+7) 줄을 메인 루프 전에 L1 으로 (레지스터 안 씀).
+    // Prefetch to L1 the scale and bias lines (channels c0g..c0g+7) that the FC1_DIRECT / I8_FC2_DIRECT epilogue reads, before the main loop (no registers used).
     CUTLASS_DEVICE static void prefetch(Params const& p,cutlass::gemm::GemmCoord tb,int,int warp_idx,int lane_idx){
       const int w=warp_idx%(WCM*WCN); const int c0g=tb.m()*TM+(w%WCM)*WM+(lane_idx/4)*(WM==32? 4 : 8); if(c0g>=p.M) return;
       asm volatile("prefetch.global.L1 [%0];" :: "l"(p.scale+c0g));
@@ -1559,10 +1551,10 @@ struct I8Cfg {
         else bb=*reinterpret_cast<const uint4*>(params->biash+mg);
       }
 #ifdef FC1_DIRECT
-      // TRT fc1 처럼 smem 없이 레지스터에서 바로 저장. W1 행을 64행 묶음 안에서 재배치해 두었다 (I8Mlp::init): 저장 행 l = s·8+g 가 원래 채널 g·8+s.
-      //   그래서 이 스레드 (g = lane/4) 의 반복 s = 0..7 값이 채널 base+g·8 .. +7 로 연속이다 → 열 n 마다 8바이트 저장.
+      // Store from registers without shared memory, as TensorRT fc1 does. W1 rows are permuted inside groups of 64 rows (I8Mlp::init): stored row l = s*8+g is original channel g*8+s.
+      //   Iterations s = 0..7 of this thread (g = lane/4) are consecutive channels base+g*8 .. +7 -> one 8-byte store per column n.
       if constexpr(FC1 && !GLU){
-        static_assert(GLU || (WM==64 && It::kIterations==8), "FC1_DIRECT 는 warp M 64");
+        static_assert(GLU || (WM==64 && It::kIterations==8), "FC1_DIRECT requires warp M 64");
         float v[8][OPC*2];
         CUTLASS_PRAGMA_UNROLL
         for(int s=0;s<8;++s,++it){
@@ -1590,19 +1582,18 @@ struct I8Cfg {
 #endif
           if(ng<Nr) *reinterpret_cast<uint2*>(reinterpret_cast<int8_t*>(params->out)+(size_t)ng*M+c0g)=make_uint2(w[0],w[1]);
 #ifdef I8_F1STF
-          asm volatile("" ::: "memory");   // 11/25: 저장을 그 자리에 둔다 (끝에 몰리지 않게)
+          asm volatile("" ::: "memory");   // keep the store here (not deferred to the end)
 #endif
         }
         return;
       }
 #endif
 #ifdef I8_FC2_DIRECT
-      // 11/24 -DI8_FC2_DIRECT: fc2 도 FC1_DIRECT 처럼 smem 없이 레지스터에서 바로 저장. W2 행을 64행 묶음 안에서 재배치 (I8Mlp::init): 저장 행 l = s·8+g 가 원래 채널 g·8+s.
-      //   이 스레드 (g = lane/4) 의 반복 s = 0..7 값이 채널 c0g .. c0g+7 로 연속 → 토큰마다 f16 8개 (16 바이트) 를 한 번에. 계산 순서는 E16 과 같다: f16(acc·s) → +bias → +잔차 (비트 같음).
-      //   ncu (11/24): E16 smem 판은 epilogue 명령 1.16M (STS.U16 77k + 주소 계산) 으로 TRT dense fc2 (0.66M) 의 1.75 배였다.
+      // -DI8_FC2_DIRECT: fc2 also stores from registers without shared memory. W2 rows are permuted inside groups of 64 rows (I8Mlp::init): stored row l = s*8+g is original channel g*8+s.
+      //   Iterations s = 0..7 of this thread (g = lane/4) are consecutive channels c0g .. c0g+7 -> 8 f16 values (16 bytes) per token at once. Same arithmetic order as E16: f16(acc*s) -> +bias -> +residual (bit-identical).
       if constexpr(!FC1 && !GLU && WM==32){
-        // 11/26: warp M 32 판 (fc2 타일 M 64, 예: 64x64 · 64x32). 반복 4번 → 스레드당 연속 4채널 (8 바이트). W2 행은 32행 묶음 안에서 재배치 (l = s·8+g ↔ 원래 g·4+s).
-        static_assert(It::kIterations==4, "I8_FC2_DIRECT WM32 는 반복 4");
+        // warp M 32 version (fc2 tile M 64, e.g. 64x64, 64x32). 4 iterations -> 4 consecutive channels per thread (8 bytes). W2 rows are permuted inside groups of 32 rows (l = s*8+g <-> original g*4+s).
+        static_assert(It::kIterations==4, "I8_FC2_DIRECT WM32 requires 4 iterations");
         float v[4][OPC*2];
         k5_unroll<4>([&](auto sc){ constexpr int s=decltype(sc)::value; it.load(f,s);
           CUTLASS_PRAGMA_UNROLL
@@ -1632,7 +1623,7 @@ struct I8Cfg {
         return;
       } else
       if constexpr(!FC1 && !GLU){
-        static_assert(WM==64 && It::kIterations==8, "I8_FC2_DIRECT 는 warp M 64");
+        static_assert(WM==64 && It::kIterations==8, "I8_FC2_DIRECT requires warp M 64");
         float v[8][OPC*2];
         k5_unroll<8>([&](auto sc){ constexpr int s=decltype(sc)::value; it.load(f,s);
           CUTLASS_PRAGMA_UNROLL
@@ -1662,11 +1653,11 @@ struct I8Cfg {
         return;
       }
 #endif
-#ifdef I8_EPI16   // 11/23: 플래그 없을 때 소스 글자를 기존과 같게 (if constexpr 로 감싸기만 해도 128x128 fc2 SASS 가 바뀜)
+#ifdef I8_EPI16   // kept as a preprocessor branch so that builds without the flag are unchanged
       if constexpr(E16 && !FC1){
-        // 11/22 -DI8_EPI16: fc2 첫 단계에서 f16(acc·s[m]) 로 바꿔 담는다 (TRT m0080 과 같은 순서: f16(acc·s) → +bias → +잔차, 비트 같음). smem · STS · LDS 절반.
+        // -DI8_EPI16: the first fc2 stage converts to f16(acc*s[m]) (same order as TensorRT: f16(acc*s) -> +bias -> +residual, bit-identical). Half the shared memory, STS and LDS.
         __half* th=reinterpret_cast<__half*>(t);
-#ifdef DN_EPI_FIX   // 11/24 E16 판도 같은 s 루프 강제 펼침 (warp 64x64 에서 누산기 로컬 메모리 방지)
+#ifdef DN_EPI_FIX   // forced unrolling of the s loop for the E16 path too (keeps accumulators out of local memory with warp 64x64)
         k5_unroll<It::kIterations>([&](auto sc){ constexpr int s=decltype(sc)::value; it.load(f,s);
           const int m=r0+s*8; const float sm=(m0+m<M)? __ldg(params->scale+m0+m) : 0.f;
           CUTLASS_PRAGMA_UNROLL
@@ -1683,13 +1674,13 @@ struct I8Cfg {
 #endif
       } else {
 #endif
-#ifdef DN_EPI_FIX   // 11/24 warp 64x64 (128x128 타일): 이 s 루프가 #pragma unroll 에도 펼쳐지지 않아 누산기 전체가 로컬 메모리 (STACK 512) 로 갔다. 템플릿 재귀로 강제로 펼친다
+#ifdef DN_EPI_FIX   // warp 64x64 (128x128 tile): #pragma unroll does not unroll this s loop and the accumulators go to local memory; template recursion forces the unroll
       k5_unroll<It::kIterations>([&](auto sc){ constexpr int s=decltype(sc)::value; it.load(f,s);
         const int m=r0+s*8;
         CUTLASS_PRAGMA_UNROLL
         for(int j=0;j<OPC;++j){ const int n=c0+j*8; t[off(m,n)]=float(f[j*2]); t[off(m,n+1)]=float(f[j*2+1]); }
       });
-      for(int s=0;s<0;++s){   // 빈 루프 (아래 기존 본문을 그대로 닫기 위해)
+      for(int s=0;s<0;++s){   // empty loop (closes the original body below)
 #else
       CUTLASS_PRAGMA_UNROLL
       K5_EPI_UNROLL
@@ -1704,11 +1695,11 @@ struct I8Cfg {
       }
 #endif
       __syncthreads();
-      // 11/22 k5 INT8 GeGLU (Gemma): FP16 fused GeGLU 의 swiglu_store 를 INT8 로 확장. 같은 행 배치 (SWIGLU_G 행 단위 gate · up 번갈아).
-      //   역양자화 g = acc·α[gate 행], u = acc·α[up 행] → GELU_tanh(g) × u (fc1 GELU 와 같은 tanh.approx 식) → × 1/s_down → s8 포화 → H [N, h] token-major.
+      // INT8 GeGLU (Gemma): INT8 version of swiglu_store. Same row layout (gate and up alternate in groups of SWIGLU_G rows).
+      //   Dequantize g = acc*alpha[gate row], u = acc*alpha[up row] -> GELU_tanh(g) x u (same tanh.approx form as fc1 GELU) -> x 1/s_down -> saturate to s8 -> H [N, h] token-major.
       if constexpr(FC1 && GLU){
         constexpr int G=SWIGLU_G, MVO=MV/2;
-        static_assert(G%V==0 && TM%(2*G)==0, "GeGLU: 타일 M 이 2*SWIGLU_G 의 배수");
+        static_assert(G%V==0 && TM%(2*G)==0, "GeGLU: tile M must be a multiple of 2*SWIGLU_G");
         const int Mo=M/2; const float qi=params->qinv;
         for(int idx=thread_idx; idx<MVO*TN; idx+=NTH){
           const int o=idx%MVO, nl=idx/MVO, ng=n0+nl;
@@ -1744,10 +1735,10 @@ struct I8Cfg {
       constexpr int steps=TN*MV/NTH, nstep=NTH/MV;
       int nl=thread_idx/MV;
 #if defined(I8_EPI16) && defined(I8_RESPF)
-      // 11/24 -DI8_RESPF=P: fc2 출력 루프에서 잔차 로드를 P 개씩 먼저 낸다. out 과 res 가 같은 버퍼 (제자리) 라 컴파일러가 앞 줄의 쓰기를 넘어 다음 로드를 당기지 못해
-      //   로드 → HADD2 가 줄마다 직렬이었다 (ncu F1: epilogue HADD2 long_scoreboard 13.6%). 각 스레드는 자기 원소만 읽고 쓰므로 먼저 읽어도 결과가 같다.
+      // -DI8_RESPF=P: the fc2 output loop loads P residual vectors ahead of the stores. out and res are the same buffer (in place), so the compiler cannot move
+      //   a load across the preceding store and the loads would be serialized. Each thread reads and writes only its own elements, so loading first gives the same result.
       if constexpr(E16 && !FC1){
-        constexpr int P=I8_RESPF; static_assert(steps%P==0,"I8_RESPF 는 steps 의 약수");
+        constexpr int P=I8_RESPF; static_assert(steps%P==0,"I8_RESPF must divide steps");
         const __half2* b2=reinterpret_cast<const __half2*>(&bb);
         CUTLASS_PRAGMA_UNROLL
         for(int i0=0;i0<steps;i0+=P){
@@ -1802,7 +1793,7 @@ struct I8Cfg {
           *reinterpret_cast<uint2*>(reinterpret_cast<int8_t*>(params->out)+(size_t)ng*M+mg)=make_uint2(w[0],w[1]);
         } else {
 #ifdef I8_FC2ONLY
-          // 11/23 -DI8_FC2ONLY: TRT FcCasAdd 와 같은 일만 — f16(acc·s) + bias (f16), 잔차 없음 (잔차 + LN 은 TRT 다음 커널).
+          // -DI8_FC2ONLY: only f16(acc*s) + bias (f16), no residual (residual + LN are done by the next TensorRT kernel).
           const __half2* b2=reinterpret_cast<const __half2*>(&bb);
           uint4 o; __half2* o2=reinterpret_cast<__half2*>(&o);
           CUTLASS_PRAGMA_UNROLL
@@ -1825,27 +1816,27 @@ struct I8Cfg {
 };
 #ifdef I8_GLU
 #ifdef FC1_DIRECT
-#error "I8_GLU 는 smem 에필로그 (FC1_DIRECT 없이)"
+#error "I8_GLU requires the shared-memory epilogue (without FC1_DIRECT)"
 #endif
-constexpr bool I8_GLU_B=true; constexpr int I8_R1=2;   // fc1 행 = 2h (gate · up)
+constexpr bool I8_GLU_B=true; constexpr int I8_R1=2;   // fc1 rows = 2h (gate, up)
 #else
 constexpr bool I8_GLU_B=false; constexpr int I8_R1=1;
 #endif
 #ifdef I8_RMS
-constexpr bool I8_RMS_B=true;    // LN2 대신 RMSNorm (평균 0, γ = 1+w, β = 0), Gemma
+constexpr bool I8_RMS_B=true;    // RMSNorm instead of LN2 (mean 0, gamma = 1+w, beta = 0), Gemma
 #else
 constexpr bool I8_RMS_B=false;
 #endif
 using I8C1=I8Cfg<TB1_M,TB1_N,WP1_M,WP1_N,ST1,true,MLP_K1,false,I8_GLU_B>;
 #ifdef FC2_DENSE2
-#if defined(I8_TK2) && defined(I8_EPI16)   // 11/24 dense 대조판 + f16 epilogue (smem 절반 → TRT dense 처럼 SM 당 2 CTA)
+#if defined(I8_TK2) && defined(I8_EPI16)   // dense control variant + f16 epilogue (half the shared memory)
 using I8C2=I8Cfg<TB2_M,TB2_N,WP2_M,WP2_N,ST2,false,MLP_K2,true,false,I8_TK2,true>;
-#elif defined(I8_TK2)   // 11/24 dense 대조판도 K 타일을 고를 수 있게 (TRT dense 128x128x64 s3 와 같은 타일). 플래그 없으면 SASS 불변
+#elif defined(I8_TK2)   // K tile of the dense control variant
 using I8C2=I8Cfg<TB2_M,TB2_N,WP2_M,WP2_N,ST2,false,MLP_K2,true,false,I8_TK2>;
 #else
 using I8C2=I8Cfg<TB2_M,TB2_N,WP2_M,WP2_N,ST2,false,MLP_K2,true>;
 #endif
-#elif defined(I8_TK2) || defined(I8_EPI16)   // 11/22 fc2 점유 수정 (플래그 없으면 아래 기존 줄 → SASS 불변)
+#elif defined(I8_TK2) || defined(I8_EPI16)   // fc2 occupancy options
 #ifndef I8_TK2
 #define I8_TK2 128
 #endif
@@ -1858,9 +1849,9 @@ using I8C2=I8Cfg<TB2_M,TB2_N,WP2_M,WP2_N,ST2,false,MLP_K2,false,false,I8_TK2,fal
 using I8C2=I8Cfg<TB2_M,TB2_N,WP2_M,WP2_N,ST2,false,MLP_K2>;
 #endif
 #ifdef I8_PROJ
-// 11/22 -DI8_PROJ: attn proj (dense INT8 D x D) + bias + 잔차를 플러그인 안으로. TRT 는 proj 출력이 플러그인으로 갈 때 i8f32 GEMM (f32 출력) +
-//   별도 __myl_CasAddAdd (cast, bias, 잔차. batch 16 ViT-L 블록당 39 us) 를 낸다. 여기서는 fc2 와 같은 epilogue (f16(acc*s) + bias, + 잔차) 로 x1 을 바로 쓴다.
-//   메인 루프는 FC2_DENSE2 대조판과 같은 CUTLASS dense (mma 16x8x32 INT8). 타일 TB3_* WP3_* ST3 (기본 128x64, warp 64x32, 2 stage).
+// -DI8_PROJ: attention projection (dense INT8 D x D) + bias + residual inside the plugin, replacing the TensorRT f32-output GEMM and its
+//   separate cast/bias/residual kernel. x1 is written directly with the same epilogue as fc2 (f16(acc*s) + bias, + residual).
+//   The main loop is the same CUTLASS dense loop as the FC2_DENSE2 variant (mma 16x8x32 INT8). Tiles TB3_* WP3_* ST3 (default 128x64, warp 64x32, 2 stages).
 #ifndef TB3_M
 #define TB3_M 128
 #define WP3_M 64
@@ -1874,9 +1865,9 @@ using I8C3=I8Cfg<TB3_M,TB3_N,WP3_M,WP3_N,ST3,false,MLP_K1,true>;
 #endif
 
 // LN2 + Q (TRT __myl_CasMeaSubMulMeaAddSqrDivMulCasMulAddCasMulMinMaxRouCas, cap_I8St/m0041):
-//   행 하나에 스레드 D/8 개, 각자 f16 8개. 합 → mean → Σ(x−mean)² → var + eps → r = 1/sqrt (IEEE)
-//   → y = f16((x−mean)·r) → HFMA2(y, γ, β) (f16) → f32 · (1/s) → [−128, 127] 자름 → 반올림 → INT8
-//   Q=false 면 양자화 없이 f16 z 를 그대로 쓴다 (y 를 __half* 로 본다, 다음 LN1 의 f16 출력 판).
+//   D/8 threads per row, 8 f16 each. sum -> mean -> sum (x-mean)^2 -> var + eps -> r = 1/sqrt (IEEE)
+//   -> y = f16((x-mean)*r) -> HFMA2(y, gamma, beta) (f16) -> f32 * (1/s) -> clamp to [-128, 127] -> round -> INT8
+//   Q=false writes the f16 z without quantization (y is viewed as __half*, for the f16 output of the next LN1).
 template<int D,bool Q=true,bool RMS=false> __global__ void __launch_bounds__(D/8) ln_q(const __half* __restrict__ x,void* __restrict__ yv,const __half* __restrict__ g,const __half* __restrict__ b,float inv,float eps){
   constexpr int T=D/8, NWp=T/32; __shared__ float red[NWp]; __shared__ float bc;
   const int row=blockIdx.x, t=threadIdx.x;
@@ -1909,7 +1900,7 @@ template<int D,bool Q=true,bool RMS=false> __global__ void __launch_bounds__(D/8
   *reinterpret_cast<uint2*>(y+(size_t)row*D+t*8)=make_uint2(w[0],w[1]);
 }
 
-// 11/22 ln_q_p: D/8 가 32 의 배수가 아닌 폭 (D=384, deitS · deit3S · caitS24) 용. 스레드를 32 배수로 올리고 남는 스레드는 0 을 더하고 쓰지 않는다. ln_q 와 연산 순서 같음.
+// ln_q_p: for widths where D/8 is not a multiple of 32 (D=384). The thread count is rounded up to a multiple of 32; the extra threads add 0 and do not store. Same arithmetic order as ln_q.
 template<int D,bool Q=true,bool RMS=false> __global__ void __launch_bounds__(((D/8+31)/32)*32) ln_q_p(const __half* __restrict__ x,void* __restrict__ yv,const __half* __restrict__ g,const __half* __restrict__ b,float inv,float eps){
   constexpr int T=D/8, NWp=(T+31)/32; __shared__ float red[NWp]; __shared__ float bc;
   const int row=blockIdx.x, t=threadIdx.x; const bool act=t<T;
@@ -1943,10 +1934,10 @@ template<int D,bool Q=true,bool RMS=false> __global__ void __launch_bounds__(((D
 }
 
 #ifdef I8_LNW
-// 11/25 -DI8_LNW: INT8 LN(+Q) 를 warp 하나가 행 하나 (128 스레드 CTA 가 4행, TRT myl LN 과 같은 배치). syncthreads · smem 없음, γ/β 를 먼저 읽는다.
-//   레인마다 D/128 조각 × f16 4개 (조각 c 는 열 c*128 + lane*4 .. +3, 합쳐 읽기). 연산은 ln_q 와 같은 식이지만 합 순서가 달라 mean · var 반올림이 조금 다를 수 있다.
+// -DI8_LNW: INT8 LN (+Q) with one warp per row (a 128-thread CTA handles 4 rows). No syncthreads or shared memory; gamma/beta are read first.
+//   Each lane handles D/128 pieces of 4 f16 (piece c covers columns c*128 + lane*4 .. +3). Same formula as ln_q, but the summation order differs, so mean and var rounding may differ slightly.
 template<int D,bool Q=true,bool RMS=false> __global__ void __launch_bounds__(128) ln_q_w(const __half* __restrict__ x,void* __restrict__ yv,const __half* __restrict__ g,const __half* __restrict__ b,float inv,float eps,int N){
-  static_assert(D%128==0,"ln_q_w: D 는 128 의 배수");
+  static_assert(D%128==0,"ln_q_w: D must be a multiple of 128");
   constexpr int C=D/128; const int lane=threadIdx.x&31, row=blockIdx.x*4+(threadIdx.x>>5); if(row>=N) return;
   uint2 raw[C], gg[C], bb[C];
 #pragma unroll
@@ -1986,9 +1977,9 @@ template<int D,bool Q=true,bool RMS=false> __global__ void __launch_bounds__(128
 #endif
 
 #ifdef I8_RADD
-// 11/22 -DI8_RADD: 잔차 덧셈을 LN2 커널로 옮긴 판. s = x + p (f16 덧셈, TRT CasAddAdd / ResAdd 와 같은 반올림) 를 sout 에 쓰고 (fc2 잔차로 씀),
-//   그 s 로 ln_q 와 같은 연산 (같은 순서) 을 한다. ln_q 자체는 건드리지 않아 기존 SASS 불변.
-// radd=2: p 가 f32 (proj GEMM 출력, bias 전) 이고 pb (f16 proj bias) 를 더한다: s = x + (f16(p) + pb).
+// -DI8_RADD: the residual add is moved into the LN2 kernel. s = x + p (f16 add, same rounding as TensorRT) is written to sout (used as the fc2 residual),
+//   and the same arithmetic as ln_q (same order) is applied to s.
+// radd=2: p is f32 (projection GEMM output before bias) and pb (f16 projection bias) is added: s = x + (f16(p) + pb).
 template<int D,bool PF=false> __global__ void __launch_bounds__(D/8) ln_q_add(const __half* __restrict__ x,const void* __restrict__ ppv,const __half* __restrict__ pb,__half* __restrict__ sout,int8_t* __restrict__ y,const __half* __restrict__ g,const __half* __restrict__ b,float inv,float eps){
   constexpr int T=D/8, NWp=T/32; __shared__ float red[NWp]; __shared__ float bc;
   const int row=blockIdx.x, t=threadIdx.x;
@@ -2029,7 +2020,7 @@ template<int D,bool PF=false> __global__ void __launch_bounds__(D/8) ln_q_add(co
 }
 #endif
 
-template<class C> struct SpW {   // 2:4 압축 가중치 + 메타 (실행 시 압축)
+template<class C> struct SpW {   // 2:4 packed weights + metadata (packed at run time)
   using EE=typename C::Mma::ElementE; using LE=typename C::Mma::LayoutE;
   cutlass::HostTensor<int8_t,LA> A; cutlass::HostTensor<EE,LE> E; int M=0, K=0;
   int init(const int8_t* W,int M_,int K_){
@@ -2059,7 +2050,7 @@ template<class C> struct SpW {   // 2:4 압축 가중치 + 메타 (실행 시 �
   }
 };
 
-template<class C> struct DnW {   // dense 가중치 (FC2_DENSE2 대조판). 2:4 값을 0 포함 그대로 올린다.
+template<class C> struct DnW {   // dense weights (FC2_DENSE2 control variant): the 2:4 values including zeros
   cutlass::HostTensor<int8_t,LA> A; int M=0, K=0;
   int init(const int8_t* W,int M_,int K_){
     M=M_; K=K_; A.reset({M,K}); memcpy(A.host_data(),W,(size_t)M*K); A.sync_device();
@@ -2083,22 +2074,22 @@ struct I8Mlp {
 #endif
   float *a1=nullptr, *b1=nullptr, *s2=nullptr; __half* b2=nullptr; float qinv=0.f;
   int8_t* H=nullptr; int Hcap=0;
-  // W1: int8 [Hd, D], al1: f32 [Hd] (fc1 act_scale·w_scale), bi1: f32 [Hd], qinv: 1/fc2 act_scale, W2: int8 [D, Hd], s2: f32 [D], bi2: f16 [D]
+  // W1: int8 [Hd, D], al1: f32 [Hd] (fc1 act_scale*w_scale), bi1: f32 [Hd], qinv: 1/fc2 act_scale, W2: int8 [D, Hd], s2: f32 [D], bi2: f16 [D]
   int init(const int8_t* W1,const float* al1,const float* bi1,float qinv_,const int8_t* W2,const float* sc2,const __half* bi2,int D_,int Hd_){
     D=D_; Hd=Hd_; qinv=qinv_;
 #if defined(MLOOP_OPT) && defined(MLOOP_CLD)
-    if(D!=MLP_K1 || Hd!=MLP_K2) return -9;   // CLD 의 ld 는 컴파일 상수
+    if(D!=MLP_K1 || Hd!=MLP_K2) return -9;   // ld of CLD is a compile-time constant
 #endif
 #ifdef FC1_DIRECT
-    std::vector<int8_t> W1p((size_t)Hd*D);   // 저장 행 l (64행 묶음 안 l = s·8+g) ← 원래 채널 g·8+s
+    std::vector<int8_t> W1p((size_t)Hd*D);   // stored row l (l = s*8+g inside a group of 64 rows) <- original channel g*8+s
     for(int r=0;r<Hd;r++){ const int b=r/64*64, l=r%64, src=b+(l%8)*8+l/8; memcpy(&W1p[(size_t)r*D],W1+(size_t)src*D,D); }
     if(int r=w1.init(W1p.data(),Hd,D)) return r;
 #else
     if(int r=w1.init(W1,I8_R1*Hd,D)) return r;
 #endif
-#ifdef I8_FC2_DIRECT   // 11/24: fc2 행 재배치 (fc1 FC1_DIRECT 와 같은 규칙). 2:4 는 K 방향이라 행을 바꿔도 그대로다
+#ifdef I8_FC2_DIRECT   // fc2 row permutation (same rule as FC1_DIRECT). 2:4 is along K, so permuting rows keeps it
     { std::vector<int8_t> W2p((size_t)D*Hd);
-#if WP2_M==32   // 11/26: warp M 32 판은 32행 묶음 (l = s·8+g ↔ 원래 g·4+s)
+#if WP2_M==32   // warp M 32: groups of 32 rows (l = s*8+g <-> original g*4+s)
       for(int r=0;r<D;r++){ const int b=r/32*32, l=r%32, src=b+(l%8)*4+l/8; memcpy(&W2p[(size_t)r*Hd],W2+(size_t)src*Hd,Hd); }
 #else
       for(int r=0;r<D;r++){ const int b=r/64*64, l=r%64, src=b+(l%8)*8+l/8; memcpy(&W2p[(size_t)r*Hd],W2+(size_t)src*Hd,Hd); }
@@ -2120,7 +2111,7 @@ struct I8Mlp {
     return e==cudaSuccess? 0 : -1;
   }
 #endif
-  // x: INT8 [N, D], res · out: f16 [N, D]
+  // x: INT8 [N, D], res, out: f16 [N, D]
   int run(const int8_t* x,const __half* res,__half* out,int N,cudaStream_t st,int8_t* Hext=nullptr){
     int8_t* Hs=Hext;
     if(!Hs && N>Hcap){ if(H) cudaFree(H); Hcap=(N+63)/64*64; if(cudaMalloc(&H,(size_t)Hcap*Hd)!=cudaSuccess) return -1; }
@@ -2132,24 +2123,24 @@ struct I8Mlp {
     const cudaError_t e=cudaGetLastError(); if(e!=cudaSuccess) fprintf(stderr,"i8mlp launch: %s\n",cudaGetErrorString(e));
     return e==cudaSuccess? 0 : -1;
   }
-  // LN2 까지: x1 (f16 [N, D], 잔차이기도 함) → out = x1 + MLP(LN2(x1)). ws = N·D (INT8 X) + N·H (INT8 H)
+  // Including LN2: x1 (f16 [N, D], also the residual) -> out = x1 + MLP(LN2(x1)). ws = N*D (INT8 X) + N*H (INT8 H)
   __half *lg=nullptr, *lb=nullptr; float linv=0.f, leps=1e-6f;
   int init_ln(const __half* g,const __half* b,float inv,float eps){ linv=inv; leps=eps; cudaMalloc(&lg,D*2); cudaMalloc(&lb,D*2);
     cudaMemcpy(lg,g,D*2,cudaMemcpyHostToDevice); cudaMemcpy(lb,b,D*2,cudaMemcpyHostToDevice); return (D==1024||D==768||D==2048||(MLP_K1==384&&D==384)||(MLP_K1==1280&&D==1280))? 0 : -5; }
-  int run_ln(const __half* x1,__half* out,int N,cudaStream_t st,int8_t* ws,void* z=nullptr,bool zq=true){   // z: 다음 LN1 출력 (zq: INT8 양자화, 아니면 f16)
-    const size_t n1=(size_t)(N+TB1_N-1)/TB1_N*TB1_N;   // B 술어 생략: fc1 은 X8 을, fc2 는 H 를 타일 배수 행까지 읽는다
+  int run_ln(const __half* x1,__half* out,int N,cudaStream_t st,int8_t* ws,void* z=nullptr,bool zq=true){   // z: next LN1 output (zq: INT8 quantized, otherwise f16)
+    const size_t n1=(size_t)(N+TB1_N-1)/TB1_N*TB1_N;   // B predicates skipped: fc1 reads X8 and fc2 reads H up to a tile multiple of rows
     int8_t* X8=ws; int8_t* Hs=ws+((n1*D+255)/256)*256;
 #ifdef I8_LNW
-    ln_q_w<MLP_K1,true,I8_RMS_B><<<(N+3)/4,128,0,st>>>(x1,X8,lg,lb,linv,leps,N);   // 11/25
+    ln_q_w<MLP_K1,true,I8_RMS_B><<<(N+3)/4,128,0,st>>>(x1,X8,lg,lb,linv,leps,N);
 #else
-    if constexpr(MLP_K1==384){ ln_q_p<384,true,I8_RMS_B><<<N,64,0,st>>>(x1,X8,lg,lb,linv,leps); } else if constexpr(MLP_K1==1280){ ln_q<1280,true,I8_RMS_B><<<N,160,0,st>>>(x1,X8,lg,lb,linv,leps); } else   // 11/22 384 · 1280 (S · H) 은 그 빌드에서만
-    if constexpr(MLP_K1==2048){ ln_q<2048,true,I8_RMS_B><<<N,256,0,st>>>(x1,X8,lg,lb,linv,leps); } else   // 2048 (Gemma) 은 그 빌드에서만 만든다 → 기존 비전 INT8 SASS 불변
+    if constexpr(MLP_K1==384){ ln_q_p<384,true,I8_RMS_B><<<N,64,0,st>>>(x1,X8,lg,lb,linv,leps); } else if constexpr(MLP_K1==1280){ ln_q<1280,true,I8_RMS_B><<<N,160,0,st>>>(x1,X8,lg,lb,linv,leps); } else   // widths 384 and 1280 are instantiated only in their own builds
+    if constexpr(MLP_K1==2048){ ln_q<2048,true,I8_RMS_B><<<N,256,0,st>>>(x1,X8,lg,lb,linv,leps); } else   // width 2048 (Gemma) is instantiated only in its own build
     if(D==1024) ln_q<1024,true,I8_RMS_B><<<N,128,0,st>>>(x1,X8,lg,lb,linv,leps); else ln_q<768,true,I8_RMS_B><<<N,96,0,st>>>(x1,X8,lg,lb,linv,leps);
 #endif
     const int r=run(X8,x1,out,N,st,Hs); if(r||!z) return r;
-    // 다음 블록 LN1 (+ QKV 입력 양자화). FP16 RL 의 MLP_LN1 과 같은 자리: MLP 출력 out 을 다시 읽어 LN 을 한 번 더 한다.
+    // Next block LN1 (+ quantization of the QKV input). Same place as MLP_LN1 in the FP16 path: the MLP output out is read back and normalized once more.
 #ifdef I8_LNW
-    if(zq) ln_q_w<MLP_K1,true><<<(N+3)/4,128,0,st>>>(out,z,l1g,l1b,l1inv,l1eps,N); else ln_q_w<MLP_K1,false><<<(N+3)/4,128,0,st>>>(out,z,l1g,l1b,l1inv,l1eps,N);   // 11/25
+    if(zq) ln_q_w<MLP_K1,true><<<(N+3)/4,128,0,st>>>(out,z,l1g,l1b,l1inv,l1eps,N); else ln_q_w<MLP_K1,false><<<(N+3)/4,128,0,st>>>(out,z,l1g,l1b,l1inv,l1eps,N);
 #else
     if constexpr(MLP_K1==384){ if(zq) ln_q_p<384,true><<<N,64,0,st>>>(out,z,l1g,l1b,l1inv,l1eps); else ln_q_p<384,false><<<N,64,0,st>>>(out,z,l1g,l1b,l1inv,l1eps); } else
     if constexpr(MLP_K1==1280){ if(zq) ln_q<1280,true><<<N,160,0,st>>>(out,z,l1g,l1b,l1inv,l1eps); else ln_q<1280,false><<<N,160,0,st>>>(out,z,l1g,l1b,l1inv,l1eps); } else
@@ -2158,7 +2149,7 @@ struct I8Mlp {
 #endif
     return cudaGetLastError()==cudaSuccess? 0 : -1; }
 #ifdef I8_RADD
-  // x (잔차) + p (attn proj 출력) → s 를 out 에 쓰고 (fc2 가 같은 out 을 잔차로 읽고 제자리에 쓴다: 원소마다 같은 스레드가 읽은 뒤 씀)
+  // x (residual) + p (attention projection output) -> s written to out (fc2 reads the same out as the residual and writes in place: per element the same thread reads, then writes)
   int run_ln_add(const __half* x,const __half* p,__half* out,int N,cudaStream_t st,int8_t* ws){
     const size_t n1=(size_t)(N+TB1_N-1)/TB1_N*TB1_N; int8_t* X8=ws; int8_t* Hs=ws+((n1*D+255)/256)*256;
     if(D==1024) ln_q_add<1024><<<N,128,0,st>>>(x,p,nullptr,out,X8,lg,lb,linv,leps); else if(D==768) ln_q_add<768><<<N,96,0,st>>>(x,p,nullptr,out,X8,lg,lb,linv,leps); else return -5;
@@ -2170,16 +2161,16 @@ struct I8Mlp {
     if(D==1024) ln_q_add<1024,true><<<N,128,0,st>>>(x,p,pb,out,X8,lg,lb,linv,leps); else if(D==768) ln_q_add<768,true><<<N,96,0,st>>>(x,p,pb,out,X8,lg,lb,linv,leps); else return -5;
     return run(X8,out,out,N,st,Hs); }
 #endif
-  // 다음 LN1: γ · β (f16), inv = 1/QKV act_scale (zq=1 일 때만 씀)
+  // next LN1: gamma, beta (f16), inv = 1/QKV act_scale (used only when zq=1)
   __half *l1g=nullptr, *l1b=nullptr; float l1inv=0.f, l1eps=1e-6f;
   int init_ln1(const __half* g,const __half* b,float inv,float eps){ l1inv=inv; l1eps=eps; cudaMalloc(&l1g,D*2); cudaMalloc(&l1b,D*2);
     cudaMemcpy(l1g,g,D*2,cudaMemcpyHostToDevice); cudaMemcpy(l1b,b,D*2,cudaMemcpyHostToDevice); return 0; }
 #ifdef I8_PROJ
   DnW<I8C3> w3; float* s3=nullptr; __half* b3=nullptr;
-  // W3: int8 [D, D] (출력 x 입력), sc3: f32 [D] (proj act_scale * w_scale), bi3: f16 [D]
+  // W3: int8 [D, D] (out x in), sc3: f32 [D] (proj act_scale * w_scale), bi3: f16 [D]
   int init_proj(const int8_t* W3,const float* sc3,const __half* bi3){ if(int r=w3.init(W3,D,D)) return r;
     cudaMalloc(&s3,D*4); cudaMalloc(&b3,D*2); cudaMemcpy(s3,sc3,D*4,cudaMemcpyHostToDevice); cudaMemcpy(b3,bi3,D*2,cudaMemcpyHostToDevice); return 0; }
-  // x: 블록 입력 (잔차, f16 [N, D]), a8: proj 입력 (INT8 [N, D]) -> out = x1 = x + proj(a8), 그 out 으로 LN2 ~ 잔차 (fc2 는 제자리)
+  // x: block input (residual, f16 [N, D]), a8: projection input (INT8 [N, D]) -> out = x1 = x + proj(a8), then LN2 through the residual on that out (fc2 in place)
   int run_proj(const __half* x,const int8_t* a8,__half* out,int N,cudaStream_t st,int8_t* ws){
     typename I8C3::Epi::FusionCallbacks::Arguments g3; g3.out=out; g3.scale=s3; g3.biash=b3; g3.res=x; g3.M=D; g3.N=N;
     w3.run(a8,N,g3,st); return run_ln(out,out,N,st,ws); }
@@ -2190,7 +2181,7 @@ struct I8Mlp {
 #include <random>
 #include <algorithm>
 #include <cmath>
-// 단독 시험: 호스트 기준 (같은 연산 순서, tanh 는 std::tanh — MUFU.TANH 근사와 달라 fc1 INT8 은 ±1 차이가 날 수 있음) 과 비교, 시간 (24벌 순환)
+// Standalone test: compares with a host reference (same arithmetic order; tanh is std::tanh, which differs from the MUFU.TANH approximation, so fc1 INT8 may differ by +-1) and times the MLP (24 instances in rotation)
 int main(int argc, char** argv) {
   const int D = atoi(argv[1]), Hd = atoi(argv[2]), N = atoi(argv[3]), NW = 24;
   std::mt19937 rng(3); std::uniform_int_distribution<int> u(-60, 60);
@@ -2203,23 +2194,23 @@ int main(int argc, char** argv) {
   const float qinv = 1.f / 0.02f;
   std::vector<I8Mlp> ops(NW); std::vector<int8_t> W1, W2;
   for (int w = 0; w < NW; w++) { auto a = mk(Hd, D), b = mk(D, Hd);
-    if (int r = ops[w].init(a.data(), al1.data(), bi1.data(), qinv, b.data(), sc2.data(), bi2.data(), D, Hd)) { printf("init 실패 %d\n", r); return 1; }
+    if (int r = ops[w].init(a.data(), al1.data(), bi1.data(), qinv, b.data(), sc2.data(), bi2.data(), D, Hd)) { printf("init failed %d\n", r); return 1; }
     if (!w) { W1 = a; W2 = b; } }
   std::vector<int8_t> x((size_t)N * D); for (auto& v : x) v = int8_t(u(rng));
   std::vector<__half> r((size_t)N * D); for (auto& v : r) v = __float2half(float(u(rng)) / 16);
-  int8_t* dx; __half *dr, *dy; cudaMalloc(&dx, x.size() + (size_t)128 * D); cudaMemset(dx, 0, x.size() + (size_t)128 * D); /* B 술어 생략 판은 타일 배수 행까지 읽는다 */ cudaMalloc(&dr, r.size() * 2); cudaMalloc(&dy, r.size() * 2);
+  int8_t* dx; __half *dr, *dy; cudaMalloc(&dx, x.size() + (size_t)128 * D); cudaMemset(dx, 0, x.size() + (size_t)128 * D); /* without B predicates, rows are read up to a tile multiple */ cudaMalloc(&dr, r.size() * 2); cudaMalloc(&dy, r.size() * 2);
   cudaMemcpy(dx, x.data(), x.size(), cudaMemcpyHostToDevice); cudaMemcpy(dr, r.data(), r.size() * 2, cudaMemcpyHostToDevice);
-  if (ops[0].run(dx, dr, dy, N, 0) || cudaDeviceSynchronize() != cudaSuccess) { printf("실행 오류 %s\n", cudaGetErrorString(cudaGetLastError())); return 1; }
+  if (ops[0].run(dx, dr, dy, N, 0) || cudaDeviceSynchronize() != cudaSuccess) { printf("run error %s\n", cudaGetErrorString(cudaGetLastError())); return 1; }
   std::vector<int8_t> h((size_t)N * Hd); cudaMemcpy(h.data(), ops[0].H, h.size(), cudaMemcpyDeviceToHost);
   std::vector<__half> y(r.size()); cudaMemcpy(y.data(), dy, y.size() * 2, cudaMemcpyDeviceToHost);
   long d1 = 0, d1big = 0, d2 = 0;
-  for (int n = 0; n < N; n++) for (int m = 0; m < Hd; m++) {   // fc1: 기준 (tanh 는 정확값)
+  for (int n = 0; n < N; n++) for (int m = 0; m < Hd; m++) {   // fc1: reference (exact tanh)
     long acc = 0; for (int k = 0; k < D; k++) acc += long(W1[(size_t)m * D + k]) * x[(size_t)n * D + k];
     float xx = float(acc) * al1[m] + bi1[m]; float uu = (xx * 0.035677425563335418701f * xx + 0.79788500070571899414f) * xx;
     float g = (std::tanh(uu) * xx + xx) * 0.5f * qinv; int q = int(std::nearbyint(g)); q = std::max(-128, std::min(127, q));
     int dd = std::abs(q - h[(size_t)n * Hd + m]); d1 += dd != 0; d1big += dd > 1; }
   auto hadd = [](__half p, __half q) { return __float2half_rn(__half2float(p) + __half2float(q)); };
-  for (int n = 0; n < N; n++) for (int m = 0; m < D; m++) {   // fc2: GPU 의 H 를 입력으로 비트 비교
+  for (int n = 0; n < N; n++) for (int m = 0; m < D; m++) {   // fc2: bit comparison with the GPU H as input
     long acc = 0; for (int k = 0; k < Hd; k++) acc += long(W2[(size_t)m * Hd + k]) * h[(size_t)n * Hd + k];
     __half o = hadd(r[(size_t)n * D + m], hadd(__float2half_rn(float(acc) * sc2[m]), bi2[m]));
     d2 += __half2float(o) != __half2float(y[(size_t)n * D + m]); }
@@ -2228,17 +2219,17 @@ int main(int argc, char** argv) {
   for (int rep = 0; rep < 5; rep++) { cudaEventRecord(a); for (int i = 0; i < NW * 20; i++) ops[i % NW].run(dx, dr, dy, N, 0);
     cudaEventRecord(b); cudaEventSynchronize(b); float ms; cudaEventElapsedTime(&ms, a, b); v.push_back(ms * 1000.f / (NW * 20)); }
   std::sort(v.begin(), v.end());
-  printf("D %d H %d N %d | fc1 %dx%d s%d · fc2 %dx%d s%d | fc1 INT8 차이 %ld (|d|>1: %ld) / %ld, fc2 비트 차이 %ld | MLP %.2f us\n", D, Hd, N,
+  printf("D %d H %d N %d | fc1 %dx%d s%d, fc2 %dx%d s%d | fc1 INT8 diff %ld (|d|>1: %ld) / %ld, fc2 bit diff %ld | MLP %.2f us\n", D, Hd, N,
          TB1_M, TB1_N, ST1, TB2_M, TB2_N, ST2, d1, d1big, (long)N * Hd, d2, v[2]);
   return 0;
 }
 #else
 extern "C" I8Mlp* i8mlp_create(const int8_t* W1, const float* a1, const float* b1, float qinv, const int8_t* W2, const float* s2, const __half* b2, int D, int Hd) {
-  auto* o = new I8Mlp; int r = o->init(W1, a1, b1, qinv, W2, s2, b2, D, Hd); if (r) { fprintf(stderr, "i8mlp init 실패 %d\n", r); delete o; return nullptr; } return o; }
+  auto* o = new I8Mlp; int r = o->init(W1, a1, b1, qinv, W2, s2, b2, D, Hd); if (r) { fprintf(stderr, "i8mlp init failed %d\n", r); delete o; return nullptr; } return o; }
 extern "C" int i8mlp_run(I8Mlp* o, const int8_t* x, const __half* res, __half* out, int N, cudaStream_t st, void* ws) { return o->run(x, res, out, N, st, (int8_t*)ws); }
 extern "C" void i8mlp_destroy(I8Mlp* o) { delete o; }
 #ifdef I8_FC2ONLY
-// 11/23: fc2 하나만 (h = INT8 [N, H] = TRT fc1+GELU+Q 출력, out = f16 [N, D] = f16(acc·s2) + b2)
+// fc2 only (h = INT8 [N, H] = output of the TensorRT fc1+GELU+Q, out = f16 [N, D] = f16(acc*s2) + b2)
 extern "C" int i8mlp_run_fc2(I8Mlp* o, const int8_t* h, __half* out, int N, cudaStream_t st) { return o->run_fc2(h, out, N, st); }
 #endif
 extern "C" int i8mlp_init_ln(I8Mlp* o, const __half* g, const __half* b, float inv, float eps) { return o->init_ln(g, b, inv, eps); }

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-# be_cf.py <in.onnx> <out.plan> [plugin.so] — build a TensorRT engine (FP16, SPARSE_WEIGHTS). NOSPARSE=1 disables sparsity. BREAK=1 marks fc1 outputs as network outputs. SPJ=<path> logs the sparse candidates and choices.
-#   (original development notes below, in Korean)
-# be_cf.py <in.onnx> <out.plan> [plugin.so] — 11/21 실험 1 (TRT native counterfactual). batch 하네스 be.py 와 같은 빌드에 두 가지를 더했다.
-#   BREAK=1: fc1 출력 (bias Add, 없으면 MatMul) 을 네트워크 출력으로도 내보내 GELU 융합을 끊는다 (fc1_sparse_candidates/real/r.py 와 같은 방법).
-#   SPJ=<경로>: 빌드 로그의 (Sparsity) Found/Chose 줄과 엔진 inspector 의 sparse 커널 수를 JSON 한 줄로 남긴다.
-#   NOSPARSE=1: SPARSE_WEIGHTS 를 켜지 않는다 (TRT dense). TRT 11 은 FP16 플래그가 없어 fp16_graph.py 로 내린 그래프를 쓴다.
+# be_cf.py <in.onnx> <out.plan> [plugin.so] — build a TensorRT engine (FP16, SPARSE_WEIGHTS).
+#   BREAK=1: also mark each fc1 output (bias Add, or MatMul if there is none) as a network output, which breaks the GELU fusion.
+#   SPJ=<path>: write one JSON line with the (Sparsity) Found/Chose lines of the build log and the number of sparse kernels in the engine inspector.
+#   NOSPARSE=1: do not set SPARSE_WEIGHTS (dense TensorRT). TensorRT 11 has no FP16 flag, so the graph is converted with fp16_graph.py first.
 import ctypes, os, re, json, subprocess, sys
 import tensorrt as trt
 src, dst = sys.argv[1:3]; so = sys.argv[3] if len(sys.argv) > 3 else None
@@ -44,7 +42,7 @@ if os.environ.get("SPJ"):
     en = trt.Runtime(lg).deserialize_cuda_engine(bytes(pl)); js = json.loads(en.create_engine_inspector().get_engine_information(trt.LayerInformationFormat.JSON))
     K = [str(l.get("TacticName", "")) + " " + str(l.get("Name", "")) if isinstance(l, dict) else str(l) for l in js["Layers"]]
     L_ = lg.sp; open(os.environ["SPJ"] + ".log", "w").write("\n".join(L_) + "\n")
-    nm = lambda w: set(x.strip() for l in L_ if w in l for x in l.split(":", 1)[-1].split(",") if x.strip())   # 같은 줄이 여러 번 찍혀 층 이름으로 중복 제거
+    nm = lambda w: set(x.strip() for l in L_ if w in l for x in l.split(":", 1)[-1].split(",") if x.strip())   # the same line is logged several times: deduplicate by layer name
     F = nm("eligible"); Cc = nm("Chose"); cnt = lambda S, w: sum(bool(re.search(r'mlp(?:_channels)?/%s/' % w, x)) for x in S)
     json.dump(dict(marked=len(marked), found_fc1=cnt(F, "fc1"), found_fc2=cnt(F, "fc2"), chose_fc1=cnt(Cc, "fc1"), chose_fc2=cnt(Cc, "fc2"),
                    found_all=len(F), chose_all=len(Cc),

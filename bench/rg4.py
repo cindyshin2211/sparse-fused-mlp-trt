@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # rg4.py <plan> <plugin.so> <s|g> <out.pt> — time one engine (g = CUDA Graph replay, s = plain execute). Prints JSON with the median latency in ms and saves the output tensor.
-#   (original development notes below, in Korean)
-# rg4.py <plan> <so> <s|g> <out.pt> — 11/21 rg3.py 와 같다. 다만 반복 수를 시간에 맞춘다 (큰 batch · Orin 에서 800회가 수십 분 걸리는 문제).
-#   워밍업: 50회 이상 그리고 WARM 초 이상 (기본 5 s, 11/21 클럭 · 열 안정), 최대 60 s → 추정 1회 시간 t 로 n = clamp(10 s / t, 60, 800) 회 재고 앞 3/8 을 버린다 (rg3 는 800 중 300 버림). 출력 키에 n 을 더했다.
+#   Warm-up: at least 50 iterations and WARM seconds (default 5), at most 60 s. Then n = clamp(10 s / t, 60, 800) timed iterations, where t is the estimated
+#   time of one iteration; the first 3/8 are dropped.
 import ctypes,json,sys,time,statistics as st
 import tensorrt as trt,torch
 plan,so,mode,out=sys.argv[1:5]

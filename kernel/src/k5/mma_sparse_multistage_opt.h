@@ -95,9 +95,9 @@ template <
     int Stages,
     /// Used for partial specialization
     typename Enable = bool,
-    int kLdA = 0,   // 11/16: A (압축 가중치, RowMajor) ld 가 컴파일 상수면 > 0
-    int kLdB = 0,   //        B (활성, ColumnMajor) ld
-    bool kBNoPred = false>  // B 술어 생략 (fc2: H 버퍼가 타일 배수 이상으로 잡혀 있을 때, 실행부에서 검사)
+    int kLdA = 0,   // > 0 if the leading dimension of A (compressed weights, RowMajor) is a compile-time constant
+    int kLdB = 0,   // leading dimension of B (activations, ColumnMajor)
+    bool kBNoPred = false>  // skip the B predicate (fc2: the H buffer is allocated to at least a tile multiple; checked by the caller)
 class SparseMmaMultistageOpt : 
   public SparseMmaBase<Shape_, Policy_, Stages> {
 public:
@@ -361,33 +361,33 @@ public:
   }
 
   /// Perform a threadblock-scoped matrix multiply-accumulate
-  // ===== 11/16 변경 (SparseMmaMultistageOpt) =====
-  //  MLOOP_NOMASK=1 : 정상 구간 반복에서 clear_mask 를 없앤다 (복사 있는 루프 / 복사 없는 꼬리 루프로 분리).
-  //  MLOOP_ROT2=1   : stage 2 에서 TRT 처럼 "앞 반복 로드 대기 → 방금 다 읽은 버퍼에 다음다음 타일 발행" 으로 돌린다.
+  // ===== Differences from SparseMmaMultistage (SparseMmaMultistageOpt) =====
+  //  MLOOP_NOMASK=1 : no clear_mask in the steady-state iterations (split into a loop with copies and a tail loop without copies).
+  //  MLOOP_ROT2=1   : with 2 stages, rotate as "wait for the previous load, then issue the tile after next into the buffer just consumed".
 #ifndef MLOOP_NOMASK
 #define MLOOP_NOMASK 1
 #endif
 #ifndef MLOOP_ROT2
 #define MLOOP_ROT2 1
 #endif
-  // MLOOP_ROT2_TAIL=1 (11/23): ROT2 꼬리의 마지막 반복은 기다릴 로드가 없으니 wait·BAR·빈 fence 를 뺀다.
-  //   루프 뒤 fence+wait<0> 도 뺀다 (꼬리 첫 반복의 wait<0> 로 이미 다 끝남). epilogue 앞 __syncthreads 는 둔다.
+  // MLOOP_ROT2_TAIL=1: the last iteration of the ROT2 tail has no load to wait for, so wait, barrier and the empty fence are skipped.
+  //   The fence + wait<0> after the loop is skipped too (the first tail iteration already waited). __syncthreads before the epilogue stays.
 #ifndef MLOOP_ROT2_TAIL
 #define MLOOP_ROT2_TAIL 0
 #endif
   static constexpr bool kRot = (MLOOP_ROT2 != 0) && (Base::kStages == 2);
-  // MLOOP_CLD: A · B 전역 주소를 "타일 시작 포인터 + 컴파일 상수 오프셋" 으로 만든다.
-  //   CUTLASS iterator 는 pointer_ + k*inc_strided_ (실행 시간 stride) 라 반복마다 IMAD.WIDE · LEA.HI.X 가 생긴다.
-  //   술어 (N · M 경계) 는 iterator 의 것을 그대로 쓴다 (첫 타일 뒤로는 바뀌지 않는다).
+  // MLOOP_CLD: form the global addresses of A and B as "tile start pointer + compile-time constant offset".
+  //   The CUTLASS iterator uses pointer_ + k*inc_strided_ (run-time stride), which costs IMAD.WIDE and LEA.HI.X every iteration.
+  //   The predicates (N and M bounds) are taken from the iterator as is (they do not change after the first tile).
   static constexpr bool kCld = (kLdA > 0) && (kLdB > 0) &&
       platform::is_same<typename IteratorA::Layout, layout::RowMajor>::value &&
       platform::is_same<typename IteratorB::Layout, layout::ColumnMajor>::value &&
       IteratorA::kAccessesPerVector == 1 && IteratorB::kAccessesPerVector == 1;
   static constexpr int kElemBytes = sizeof_bits<typename IteratorA::Element>::value / 8;
-  // [ptr+상수] 형태 cp.async. CUTLASS cp_async 는 주소를 레지스터로만 받아 ptxas 가 상수를 접지 않는다 (IADD3+IMAD.X 2개/접근).
+  // cp.async with a [ptr + constant] address. CUTLASS cp_async takes the address in a register, so ptxas cannot fold the constant (IADD3 + IMAD.X per access).
   template <int kOff, int kBytes, cutlass::arch::CacheOperation::Kind kOp>
   CUTLASS_DEVICE static void cp_async_off(void *smem_ptr, char const *g, bool pred) {
-    static_assert(kBytes == 16, "16바이트 접근만");
+    static_assert(kBytes == 16, "16-byte accesses only");
     unsigned s = cutlass::arch::cutlass_get_smem_pointer(smem_ptr);
     if constexpr (kOp == cutlass::arch::CacheOperation::Global) {
       asm volatile("{\n  .reg .pred p;\n  setp.ne.b32 p, %0, 0;\n"
@@ -407,7 +407,7 @@ public:
                    "}\n" ::"r"((int)pred), "r"(s), "l"(g), "n"(kOff));
     }
   }
-  // mask: 접근 j 의 술어 비트 (루프 밖에서 한 번 만든다). A 는 M 이 타일 배수라 전부 1 (실행부에서 검사).
+  // mask: predicate bit of access j (built once outside the loop). For A it is all ones because M is a tile multiple (checked by the caller).
   template <class It, class SIt, int kLd, int kIters, cutlass::arch::CacheOperation::Kind kOp, int j, int jEnd>
   CUTLASS_DEVICE static void cld_group(SIt &sit, char const *g, uint32_t mask) {
     if constexpr (j < jEnd && j < kIters) {
@@ -466,7 +466,7 @@ public:
   CUTLASS_DEVICE
   void operator()(int gemm_k_iterations, FragmentC &accum, IteratorA iterator_A,
                   IteratorB iterator_B, IteratorE iterator_E, FragmentC const &src_accum) {
-    // MLOOP_PRO1=1 (11/25): TRT 처럼 첫 stage 만 내고 기다린 뒤 (wait<0> + BAR) 나머지 stage 를 낸다 (ROT2 만).
+    // MLOOP_PRO1=1: issue only the first stage, wait (wait<0> + barrier), then issue the remaining stages (ROT2 only).
     auto issue_stage = [&]() {
       iterator_A.clear_mask(gemm_k_iterations == 0);
       iterator_B.clear_mask(gemm_k_iterations == 0);
@@ -531,7 +531,7 @@ public:
       CUTLASS_PRAGMA_UNROLL
       for (int stage = kPre; stage < kPro; ++stage) issue_stage();
     }
-    if (kRot) {  // 버퍼를 전부 채웠으니 쓰기 위치를 0 으로 되돌린다
+    if (kRot) {  // all buffers are filled, so reset the write position to 0
       this->smem_iterator_A_.add_tile_offset({0, -Base::kStages});
       this->smem_iterator_B_.add_tile_offset({-Base::kStages, 0});
       this->smem_iterator_E_.add_tile_offset({0, -Base::kStages});
@@ -624,7 +624,7 @@ public:
             arch::cp_async_wait<Base::kStages - 2>();
             __syncthreads();
           } else {
-            // 앞 반복에서 낸 타일 (다음 반복이 읽을 버퍼) 을 기다리고, 모든 warp 가 현재 버퍼를 다 읽었음을 맞춘다.
+            // Wait for the tile issued in the previous iteration (the buffer the next iteration reads) and make sure every warp has finished reading the current buffer.
             if (!kLast) {
               arch::cp_async_wait<0>();
               __syncthreads();
@@ -638,7 +638,7 @@ public:
           }
           if (kCopy) {
             if constexpr (kCld) {
-              gA += IteratorA::Shape::kColumn * kElemBytes;   // K 방향 (연속) 한 타일
+              gA += IteratorA::Shape::kColumn * kElemBytes;   // one tile along K (contiguous)
               gB += IteratorB::Shape::kRow * kElemBytes;
             } else {
               iterator_A.add_tile_offset({0, 1});
@@ -713,7 +713,7 @@ public:
   }
 };
 
-// DefaultSparseMma 가 만든 SparseMmaMultistage 를 같은 인자의 Opt 로 바꾼다.
+// Maps the SparseMmaMultistage chosen by DefaultSparseMma to the Opt version with the same arguments.
 template <class M, int LdA = 0, int LdB = 0, bool BNoPred = false> struct ToSparseMmaOpt { using type = M; };
 template <typename S, typename IA, typename SIA, cutlass::arch::CacheOperation::Kind CA,
           typename IB, typename SIB, cutlass::arch::CacheOperation::Kind CB, typename EC, typename LC_,

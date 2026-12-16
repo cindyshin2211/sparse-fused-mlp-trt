@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 # fp16_graph.py <in.onnx> <out.onnx> — convert an ONNX graph with custom ops to FP16 (needed for TensorRT 11, which has no FP16 builder flag).
-#   (original development notes below, in Korean)
-"""fp16_graph.py — 커스텀 op 가 있는 ONNX 를 FP16 으로 바꾼다 (ModelOpt AutoCast 는 커스텀 op 그래프를 처리하려면 TRT 가 필요).
-TRT 11 은 BuilderFlag.FP16 이 없어서 필요하다. 모든 FLOAT 가중치·상수를 FLOAT16 으로 내리고, 입력 뒤와 출력 앞에 Cast 를 넣어
-입출력은 FP32 로 유지한다. 사용: fp16_graph.py <in.onnx> <out.onnx>"""
+"""Convert all FLOAT weights and constants to FLOAT16 and insert Casts after the inputs and before the outputs,
+so that the network inputs and outputs stay FP32. Usage: fp16_graph.py <in.onnx> <out.onnx>"""
 import sys, numpy as np, onnx
 from onnx import TensorProto as T, helper as H, numpy_helper as N
 m = onnx.load(sys.argv[1]); g = m.graph
@@ -14,7 +12,7 @@ for t in g.initializer: down(t)
 for n in g.node:
     for a in n.attribute:
         if a.type == onnx.AttributeProto.TENSOR: down(a.t)
-        if n.op_type == "Cast" and a.name == "to" and a.i == T.FLOAT: a.i = T.FLOAT16   # 어텐션의 Shape → Cast(FLOAT) → Sqrt 경로
+        if n.op_type == "Cast" and a.name == "to" and a.i == T.FLOAT: a.i = T.FLOAT16   # the Shape -> Cast(FLOAT) -> Sqrt path in attention
 i, o = g.input[0].name, g.output[0].name
 for n in g.node:
     for lst in (n.input, n.output):
