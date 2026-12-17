@@ -155,20 +155,21 @@ Click a GPU to open its table. Rows are models, columns are batch sizes, values 
 <summary><b>Is breaking GELU fusion enough?</b> No: the extra GELU pass can cost more than sparsity gains.</summary>
 
 Replacing GELU with a standalone plugin lets TensorRT pick a sparse FC1 without changing the graph outputs.
-Median latency change against TensorRT 2:4 default, 41 cells:
+Median latency change against TensorRT 2:4 default, 57 cells (DeiT-S, DeiT-B, ViT-L; batch 1 to 16, Orin 1 to 8):
 
 <div align="center">
 
 | GPU | TensorRT, GELU fusion broken | Fused sparse kernel |
 |---|---:|---:|
 | RTX 5090 | +1.1% | **-8.4%** |
-| RTX 2000 Ada | -6.9% | **-9.2%** |
-| RTX A6000 | -1.3% | **-5.4%** |
-| Jetson AGX Orin | +5.8% | **-2.9%** |
+| RTX 2000 Ada | -6.0% | **-8.8%** |
+| RTX A6000 | -1.0% | **-4.8%** |
+| Jetson AGX Orin | +5.8% | **-2.8%** |
 
 </div>
 
-The fused sparse kernel is faster than the fusion-broken engine in 40 of 41 cells.
+Breaking the fusion alone is faster than the default in 26 of 57 cells (Ada 15/15, A6000 8/15, RTX 5090 2/15, Orin 1/12).
+The fused sparse kernel is faster than the fusion-broken engine in 54 of 57 cells and faster than the default in 56 (one tie).
 
 </details>
 
@@ -322,7 +323,7 @@ GEMM time        T = a + b * R * K,           R = ceil(#CTAs / #SMs)
 Fusion saving    dT = (alpha + beta*H) + delta * s(H / L2) * H - gamma * R * BM * BN
 ```
 
-`K` is the GEMM inner dimension, `H` the FC1 output size in MB, `BM x BN` the FC1 tile.
+`K` is the GEMM inner dimension, `H` the FC1 output size (10^6 bytes in the `beta` term, MiB in the L2 term and in `H / L2`), `BM x BN` the FC1 tile.
 
 ```bash
 cd model
@@ -348,7 +349,7 @@ tensor-core term: `T = a + R*K*(t*BM*BN*[1 or 1/2] + m*(BM+BN))` (fitted after t
 |---|---|
 | `results/grid_4gpu.json` | Latency change vs the faster TensorRT 2:4 engine, per GPU and model. Values are ordered by batch 1, 2, 4, ..., 128 (Orin: 1 to 8) |
 | `results/ablation_2x2.json` | 2x2 ablation at batch 1, five models, four GPUs |
-| `results/unfused_trt_4gpu.json` | A/B/C comparison summary, 41 cells |
+| `results/unfused_trt_4gpu.json` | A/B/C comparison summary, 57 cells |
 
 ## Scope
 
