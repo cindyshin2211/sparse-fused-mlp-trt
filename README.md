@@ -162,7 +162,7 @@ Median latency change against TensorRT 2:4 default, 57 cells (DeiT-S, DeiT-B, Vi
 | GPU | TensorRT, GELU fusion broken | Fused sparse kernel |
 |---|---:|---:|
 | RTX 5090 | +1.1% | **-8.4%** |
-| RTX 2000 Ada | -6.0% | **-8.8%** |
+| RTX 2000 Ada | -6.0% | **-9.2%** |
 | RTX A6000 | -1.0% | **-4.8%** |
 | Jetson AGX Orin | +5.8% | **-2.8%** |
 
